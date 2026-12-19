@@ -2,6 +2,7 @@
 import os
 import re
 import time
+import html
 import threading
 import requests
 import psycopg
@@ -21,6 +22,8 @@ WEBHOOK_PATH = "/telegram-webhook"
 WEBHOOK_SECRET = BOT_TOKEN.replace(":", "")
 
 app = Flask(__name__)
+
+BOT_USERNAME = None
 
 # ================= DATABASE =================
 
@@ -99,22 +102,41 @@ def tg(method, data=None):
         return {}
 
 
-def send_text(chat_id, text, keyboard=None):
+def send_text(chat_id, text, keyboard=None,
+              reply_to_message_id=None, parse_mode=None):
+
     data = {
         "chat_id": chat_id,
         "text": text
     }
+
     if keyboard:
         data["reply_markup"] = keyboard
+
+    if reply_to_message_id:
+        data["reply_to_message_id"] = reply_to_message_id
+        data["allow_sending_without_reply"] = True
+
+    if parse_mode:
+        data["parse_mode"] = parse_mode
+
     return tg("sendMessage", data)
 
 
 def format_size(size):
     if not size:
         return "Unknown size"
-    if size < 1024 * 1024:
+
+    if size >= 1024 ** 3:
+        return f"{size / (1024 ** 3):.1f} GB"
+
+    if size >= 1024 ** 2:
+        return f"{size / (1024 ** 2):.0f} MB"
+
+    if size >= 1024:
         return f"{size / 1024:.1f} KB"
-    return f"{size / (1024 * 1024):.1f} MB"
+
+    return f"{size} Bytes"
 
 
 def clean_name(name):
@@ -125,6 +147,7 @@ def clean_name(name):
 
 def search_movies(query):
     q = clean_name(query)
+
     if len(q) < 2:
         return []
 
@@ -134,18 +157,129 @@ def search_movies(query):
         ).fetchall()
 
     results = []
+
     for movie in rows:
         title = clean_name(movie["title"])
+
         if q == title or q in title or title in q:
             results.append(movie)
 
     return results[:10]
 
 
+# ================= FOOTER BUTTONS =================
+
+def footer_keyboard():
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "REMOVE ADS",
+                    "callback_data": "coming_soon"
+                },
+                {
+                    "text": "SEND ALL",
+                    "callback_data": "coming_soon"
+                }
+            ],
+            [
+                {
+                    "text": "QUALITY",
+                    "callback_data": "coming_soon"
+                },
+                {
+                    "text": "LANGUAGE",
+                    "callback_data": "coming_soon"
+                },
+                {
+                    "text": "SEASON",
+                    "callback_data": "coming_soon"
+                }
+            ],
+            [
+                {
+                    "text": "≪ BACK",
+                    "callback_data": "coming_soon"
+                },
+                {
+                    "text": "1",
+                    "callback_data": "coming_soon"
+                },
+                {
+                    "text": "NEXT ≫",
+                    "callback_data": "coming_soon"
+                }
+            ]
+        ]
+    }
+
+
+# ================= SEARCH RESULT DESIGN =================
+
+def get_bot_username():
+    global BOT_USERNAME
+
+    if not BOT_USERNAME:
+        info = tg("getMe").get("result", {})
+        BOT_USERNAME = info.get("username", "LoopsTv_Bot")
+
+    return BOT_USERNAME
+
+
+def create_search_result(query, results, user, elapsed):
+
+    safe_query = html.escape(query)
+
+    first_name = user.get("first_name", "User")
+    last_name = user.get("last_name", "")
+    username = user.get("username")
+
+    requested_by = f"{first_name} {last_name}".strip()
+
+    if username:
+        requested_by = username
+
+    requested_by = html.escape(requested_by)
+
+    lines = [
+        f"🏷️ <b>TITLE:</b> {safe_query}",
+        f"⏱️ <b>RESULT IN:</b> {elapsed:.2f} Seconds",
+        f"📝 <b>REQUESTED BY:</b> {requested_by}",
+        "⚜️ <b>POWERED BY:</b> ⚡ LoopsTV",
+        "",
+        "<b>Your Requested Files Are Here</b>",
+        ""
+    ]
+
+    bot_username = get_bot_username()
+
+    for index, movie in enumerate(results, start=1):
+
+        movie_id = movie["id"]
+        title = html.escape(movie["title"])
+        size = format_size(movie["file_size"])
+
+        link = (
+            f"https://t.me/{bot_username}"
+            f"?start={movie_id}"
+        )
+
+        link_text = (
+            f"{index}. [{size}] {title}"
+        )
+
+        lines.append(
+            f'<a href="{link}"><b>{link_text}</b></a>'
+        )
+
+    return "\n".join(lines)
+
+
 # ================= FILE DELIVERY =================
 
 def delete_later(chat_id, message_id):
     time.sleep(300)
+
     tg("deleteMessage", {
         "chat_id": chat_id,
         "message_id": message_id
@@ -153,6 +287,7 @@ def delete_later(chat_id, message_id):
 
 
 def deliver_file(chat_id, movie):
+
     file_type = movie["file_type"]
     file_id = movie["file_id"]
 
@@ -165,24 +300,31 @@ def deliver_file(chat_id, movie):
 
     method = methods.get(file_type, "sendDocument")
 
+    caption = (
+        f"🎬 {html.escape(movie['title'])}\n\n"
+        "⚠️ This file will be deleted after 5 minutes.\n"
+        "Please save it before the timer ends."
+    )
+
     result = tg(method, {
         "chat_id": chat_id,
         file_type: file_id,
-        "caption": (
-            f"🎬 {movie['title']}\n\n"
-            "⚠️ This file will be deleted after 5 minutes.\n"
-            "Please save it before the timer ends."
-        )
+        "caption": caption
     })
 
     if result.get("ok"):
+
         message_id = result["result"]["message_id"]
+
         threading.Thread(
             target=delete_later,
             args=(chat_id, message_id),
             daemon=True
         ).start()
+
     else:
+        print("File delivery failed:", result)
+
         send_text(
             chat_id,
             "Sorry, file delivery failed. Please try again."
@@ -192,6 +334,7 @@ def deliver_file(chat_id, movie):
 # ================= ADMIN UPLOAD =================
 
 def receive_upload(message):
+
     user = message.get("from", {})
     chat = message.get("chat", {})
     chat_id = chat.get("id")
@@ -241,17 +384,19 @@ def receive_upload(message):
         file_size
     )
 
-    bot_info = tg("getMe").get("result", {})
-    username = bot_info.get("username", "LoopsTv_Bot")
-    link = f"https://t.me/{username}?start={movie_id}"
+    bot_username = get_bot_username()
+
+    link = f"https://t.me/{bot_username}?start={movie_id}"
 
     channel_id = get_channel()
 
     if channel_id:
         send_text(
             channel_id,
-            f"🎬 {title}\n"
-            f"📦 Size: {format_size(file_size)}",
+            (
+                f"🎬 {html.escape(title)}\n"
+                f"📦 Size: {format_size(file_size)}"
+            ),
             {
                 "inline_keyboard": [[
                     {
@@ -259,61 +404,90 @@ def receive_upload(message):
                         "url": link
                     }
                 ]]
-            }
+            },
+            parse_mode="HTML"
         )
 
     send_text(
         chat_id,
-        f"✅ FILE SAVED SUCCESSFULLY\n\n"
-        f"🎬 {title}\n"
-        f"🆔 ID: {movie_id}\n"
-        f"📦 Size: {format_size(file_size)}"
+        (
+            "✅ FILE SAVED SUCCESSFULLY\n\n"
+            f"🎬 {title}\n"
+            f"🆔 ID: {movie_id}\n"
+            f"📦 Size: {format_size(file_size)}"
+        )
     )
 
 
 # ================= UPDATE HANDLER =================
 
 def handle_update(update):
-    # Set private channel by posting /setchannel there
+
+    # Channel connection
     channel_post = update.get("channel_post")
+
     if channel_post:
+
         text = channel_post.get("text", "").strip()
+
         if text == "/setchannel":
             set_channel(channel_post["chat"]["id"])
+
             send_text(
                 channel_post["chat"]["id"],
                 "✅ LoopsTV Channel Connected Successfully!"
             )
+
+        return
+
+    # Footer buttons - design only
+    callback = update.get("callback_query")
+
+    if callback:
+        tg("answerCallbackQuery", {
+            "callback_query_id": callback["id"],
+            "text": "Coming soon!"
+        })
         return
 
     message = update.get("message")
+
     if not message:
         return
 
     chat = message.get("chat", {})
     chat_id = chat.get("id")
     chat_type = chat.get("type")
+
     user = message.get("from", {})
     user_id = user.get("id")
+
     text = message.get("text", "").strip()
 
-    # Private bot chat
+    # ================= PRIVATE BOT CHAT =================
+
     if chat_type == "private":
+
         if text.startswith("/start"):
+
             parts = text.split(maxsplit=1)
 
             if len(parts) == 2 and parts[1].isdigit():
+
                 movie = get_movie(int(parts[1]))
+
                 if movie:
                     deliver_file(chat_id, movie)
                 else:
                     send_text(chat_id, "❌ File not found.")
+
             else:
                 send_text(
                     chat_id,
                     "👋 Welcome to LoopsTV!\n\n"
                     "Send a movie file here to upload it (Admin only)."
                 )
+
             return
 
         if user_id == ADMIN_ID and (
@@ -323,53 +497,59 @@ def handle_update(update):
             or message.get("photo")
         ):
             receive_upload(message)
+
         return
 
-    # Search in LOOPS TV group
+    # ================= GROUP SEARCH =================
+
     if chat_type in ("group", "supergroup"):
+
         if not text or text.startswith("/"):
             return
 
+        start_time = time.time()
+
         results = search_movies(text)
 
+        elapsed = time.time() - start_time
+
+        reply_id = message.get("message_id")
+
         if results:
-            buttons = []
-            lines = [f"🔎 Search Results for: {text}\n"]
 
-            bot_username = tg("getMe").get(
-                "result", {}
-            ).get("username", "LoopsTv_Bot")
-
-            for movie in results:
-                link = (
-                    f"https://t.me/{bot_username}"
-                    f"?start={movie['id']}"
-                )
-                lines.append(
-                    f"🎬 {movie['title']}\n"
-                    f"📦 {format_size(movie['file_size'])}"
-                )
-                buttons.append([{
-                    "text": f"📥 GET FILE - {movie['title'][:35]}",
-                    "url": link
-                }])
+            result_text = create_search_result(
+                text,
+                results,
+                user,
+                elapsed
+            )
 
             send_text(
                 chat_id,
-                "\n\n".join(lines),
-                {"inline_keyboard": buttons}
+                result_text,
+                footer_keyboard(),
+                reply_to_message_id=reply_id,
+                parse_mode="HTML"
             )
 
         else:
-            send_text(
-                chat_id,
-                f"😔 ꜱᴏʀʀʏ, ɴᴏ ᴍᴀᴛᴄʜ ꜰᴏᴜɴᴅ ꜰᴏʀ: {text}\n\n"
+
+            no_match_text = (
+                f"😔 ꜱᴏʀʀʏ, ɴᴏ ᴍᴀᴛᴄʜ ꜰᴏᴜɴᴅ ꜰᴏʀ: "
+                f"{html.escape(text)}\n\n"
                 "🔎 ᴘʟᴇᴀꜱᴇ ᴠᴇʀɪꜰʏ ᴛʜᴇ ꜱᴘᴇʟʟɪɴɢ "
                 "ᴏɴ ɢᴏᴏɢʟᴇ & ꜱᴇɴᴅ ᴀɢᴀɪɴ!\n\n"
                 "✨ ʜᴏᴡ ᴛᴏ ʀᴇǫᴜᴇꜱᴛ:\n"
                 "➡️ ᴍᴏᴠɪᴇ ➔ Jawan or Jawan 2023\n"
                 "➡️ ꜱᴇʀɪᴇꜱ ➔ Loki S01 or Lucifer S03E24\n\n"
                 "🚸 ᴀᴠᴏɪᴅ ꜱʏᴍʙᴏʟꜱ ➔ ' : ( ! , . / )"
+            )
+
+            send_text(
+                chat_id,
+                no_match_text,
+                reply_to_message_id=reply_id,
+                parse_mode="HTML"
             )
 
 
@@ -382,9 +562,11 @@ def home():
 
 @app.route(WEBHOOK_PATH, methods=["POST"])
 def webhook():
+
     secret = request.headers.get(
         "X-Telegram-Bot-Api-Secret-Token", ""
     )
+
     if secret != WEBHOOK_SECRET:
         return jsonify({"ok": False}), 403
 
@@ -405,8 +587,12 @@ init_db()
 webhook_result = tg("setWebhook", {
     "url": BASE_URL + WEBHOOK_PATH,
     "secret_token": WEBHOOK_SECRET,
-    "drop_pending_updates": True
+    "drop_pending_updates": True,
+    "allowed_updates": [
+        "message",
+        "channel_post",
+        "callback_query"
+    ]
 })
 
 print("Webhook setup:", webhook_result)
-
