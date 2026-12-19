@@ -2,8 +2,8 @@
 import os
 import re
 import time
-import html
 import threading
+import html
 import requests
 import psycopg
 
@@ -43,6 +43,7 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -54,10 +55,12 @@ def init_db():
 def save_movie(title, file_id, file_type, file_size):
     with db() as conn:
         row = conn.execute("""
-            INSERT INTO movies (title, file_id, file_type, file_size)
+            INSERT INTO movies
+            (title, file_id, file_type, file_size)
             VALUES (%s, %s, %s, %s)
             RETURNING id
         """, (title, file_id, file_type, file_size)).fetchone()
+
         return row["id"]
 
 
@@ -74,6 +77,7 @@ def get_channel():
         row = conn.execute(
             "SELECT value FROM settings WHERE key = 'channel_id'"
         ).fetchone()
+
         return row["value"] if row else None
 
 
@@ -96,15 +100,26 @@ def tg(method, data=None):
             json=data or {},
             timeout=30
         )
-        return response.json()
+
+        result = response.json()
+
+        if not result.get("ok"):
+            print("Telegram API error:", result)
+
+        return result
+
     except Exception as e:
         print("Telegram API error:", e)
         return {}
 
 
-def send_text(chat_id, text, keyboard=None,
-              reply_to_message_id=None, parse_mode=None):
-
+def send_text(
+    chat_id,
+    text,
+    keyboard=None,
+    reply_to_message_id=None,
+    parse_mode=None
+):
     data = {
         "chat_id": chat_id,
         "text": text
@@ -128,13 +143,13 @@ def format_size(size):
         return "Unknown size"
 
     if size >= 1024 ** 3:
-        return f"{size / (1024 ** 3):.1f} GB"
+        return f"{size / (1024 ** 3):.2f} GB"
 
     if size >= 1024 ** 2:
-        return f"{size / (1024 ** 2):.0f} MB"
+        return f"{size / (1024 ** 2):.2f} MB"
 
     if size >= 1024:
-        return f"{size / 1024:.1f} KB"
+        return f"{size / 1024:.2f} KB"
 
     return f"{size} Bytes"
 
@@ -165,6 +180,70 @@ def search_movies(query):
             results.append(movie)
 
     return results[:10]
+
+
+# ================= BOT USERNAME =================
+
+def get_bot_username():
+    global BOT_USERNAME
+
+    if not BOT_USERNAME:
+        info = tg("getMe").get("result", {})
+        BOT_USERNAME = info.get("username", "LoopsTv_Bot")
+
+    return BOT_USERNAME
+
+
+# ================= SEARCH RESULT DESIGN =================
+
+def create_search_result(query, results, user, elapsed):
+
+    safe_query = html.escape(query)
+
+    first_name = user.get("first_name", "User")
+    last_name = user.get("last_name", "")
+    username = user.get("username")
+
+    requested_by = f"{first_name} {last_name}".strip()
+
+    if username:
+        requested_by = username
+
+    requested_by = html.escape(requested_by)
+
+    lines = [
+        f"🏷️ <b>TITLE:</b> {safe_query}",
+        f"⏱️ <b>RESULT IN:</b> {elapsed:.2f} Seconds",
+        f"📝 <b>REQUESTED BY:</b> {requested_by}",
+        "⚜️ <b>POWERED BY:</b> ⚡ LoopsTV",
+        "",
+        "<b>Your Requested Files Are Here</b>",
+        ""
+    ]
+
+    bot_username = get_bot_username()
+
+    movie_links = []
+
+    for index, movie in enumerate(results, start=1):
+
+        movie_id = movie["id"]
+        title = html.escape(movie["title"])
+        size = format_size(movie["file_size"])
+
+        link = (
+            f"https://t.me/{bot_username}"
+            f"?start={movie_id}"
+        )
+
+        link_text = f"{index}. [{size}] {title}"
+
+        movie_links.append(
+            f'<a href="{link}"><b>{link_text}</b></a>'
+        )
+
+    # हर Movie Link के बीच एक खाली लाइन
+    return "\n".join(lines) + "\n\n".join(movie_links)
 
 
 # ================= FOOTER BUTTONS =================
@@ -214,67 +293,6 @@ def footer_keyboard():
     }
 
 
-# ================= SEARCH RESULT DESIGN =================
-
-def get_bot_username():
-    global BOT_USERNAME
-
-    if not BOT_USERNAME:
-        info = tg("getMe").get("result", {})
-        BOT_USERNAME = info.get("username", "LoopsTv_Bot")
-
-    return BOT_USERNAME
-
-
-def create_search_result(query, results, user, elapsed):
-
-    safe_query = html.escape(query)
-
-    first_name = user.get("first_name", "User")
-    last_name = user.get("last_name", "")
-    username = user.get("username")
-
-    requested_by = f"{first_name} {last_name}".strip()
-
-    if username:
-        requested_by = username
-
-    requested_by = html.escape(requested_by)
-
-    lines = [
-        f"🏷️ <b>TITLE:</b> {safe_query}",
-        f"⏱️ <b>RESULT IN:</b> {elapsed:.2f} Seconds",
-        f"📝 <b>REQUESTED BY:</b> {requested_by}",
-        "⚜️ <b>POWERED BY:</b> ⚡ LoopsTV",
-        "",
-        "<b>Your Requested Files Are Here</b>",
-        ""
-    ]
-
-    bot_username = get_bot_username()
-
-    for index, movie in enumerate(results, start=1):
-
-        movie_id = movie["id"]
-        title = html.escape(movie["title"])
-        size = format_size(movie["file_size"])
-
-        link = (
-            f"https://t.me/{bot_username}"
-            f"?start={movie_id}"
-        )
-
-        link_text = (
-            f"{index}. [{size}] {title}"
-        )
-
-        lines.append(
-            f'<a href="{link}"><b>{link_text}</b></a>'
-        )
-
-    return "\n".join(lines)
-
-
 # ================= FILE DELIVERY =================
 
 def delete_later(chat_id, message_id):
@@ -300,16 +318,14 @@ def deliver_file(chat_id, movie):
 
     method = methods.get(file_type, "sendDocument")
 
-    caption = (
-        f"🎬 {html.escape(movie['title'])}\n\n"
-        "⚠️ This file will be deleted after 5 minutes.\n"
-        "Please save it before the timer ends."
-    )
-
     result = tg(method, {
         "chat_id": chat_id,
         file_type: file_id,
-        "caption": caption
+        "caption": (
+            f"🎬 {movie['title']}\n\n"
+            "⚠️ This file will be deleted after 5 minutes.\n"
+            "Please save it before the timer ends."
+        )
     })
 
     if result.get("ok"):
@@ -323,8 +339,6 @@ def deliver_file(chat_id, movie):
         ).start()
 
     else:
-        print("File delivery failed:", result)
-
         send_text(
             chat_id,
             "Sorry, file delivery failed. Please try again."
@@ -385,7 +399,6 @@ def receive_upload(message):
     )
 
     bot_username = get_bot_username()
-
     link = f"https://t.me/{bot_username}?start={movie_id}"
 
     channel_id = get_channel()
@@ -423,7 +436,7 @@ def receive_upload(message):
 
 def handle_update(update):
 
-    # Channel connection
+    # Private channel setup
     channel_post = update.get("channel_post")
 
     if channel_post:
@@ -440,7 +453,7 @@ def handle_update(update):
 
         return
 
-    # Footer buttons - design only
+    # Footer buttons
     callback = update.get("callback_query")
 
     if callback:
