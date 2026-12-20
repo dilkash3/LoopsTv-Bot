@@ -21,9 +21,11 @@ API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 WEBHOOK_PATH = "/telegram-webhook"
 WEBHOOK_SECRET = BOT_TOKEN.replace(":", "")
 
-app = Flask(__name__)
+BACKUP_LINK = "https://t.me/+1ayebiUkHWg2MmI1"
 
+app = Flask(__name__)
 BOT_USERNAME = None
+
 
 # ================= DATABASE =================
 
@@ -222,7 +224,6 @@ def create_search_result(query, results, user, elapsed):
     ]
 
     bot_username = get_bot_username()
-
     movie_links = []
 
     for index, movie in enumerate(results, start=1):
@@ -236,13 +237,21 @@ def create_search_result(query, results, user, elapsed):
             f"?start={movie_id}"
         )
 
-        link_text = f"{index}. [{size}] {title}"
-
-        movie_links.append(
-            f'<a href="{link}"><b>{link_text}</b></a>'
+        movie_link = (
+            f'<a href="{link}"><b>'
+            f'{index}. [{size}] {title}'
+            f'</b></a>'
         )
 
-    # हर Movie Link के बीच एक खाली लाइन
+        backup_text = (
+            "\n<b>-LoopsTv</b>"
+            "\n<b>⚡️Join Backup channel 💪🏼</b>"
+            f'\n<a href="{BACKUP_LINK}"><b>{BACKUP_LINK}</b></a>'
+            f'\n<a href="{BACKUP_LINK}"><b>{BACKUP_LINK}</b></a>'
+        )
+
+        movie_links.append(movie_link + backup_text)
+
     return "\n".join(lines) + "\n\n".join(movie_links)
 
 
@@ -296,12 +305,27 @@ def footer_keyboard():
 # ================= FILE DELIVERY =================
 
 def delete_later(chat_id, message_id):
+
     time.sleep(300)
 
-    tg("deleteMessage", {
+    result = tg("deleteMessage", {
         "chat_id": chat_id,
         "message_id": message_id
     })
+
+    if result.get("ok"):
+
+        send_text(
+            chat_id,
+            (
+                "ʏᴏᴜʀ ᴀʟʟ ᴠɪᴅᴇᴏꜱ/ꜰɪʟᴇꜱ "
+                "ᴀʀᴇ ᴅᴇʟᴇᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ !\n"
+                "ᴋɪɴᴅʟʏ ꜱᴇᴀʀᴄʜ ᴀɢᴀɪɴ"
+            )
+        )
+
+    else:
+        print("File deletion failed:", result)
 
 
 def deliver_file(chat_id, movie):
@@ -436,7 +460,6 @@ def receive_upload(message):
 
 def handle_update(update):
 
-    # Private channel setup
     channel_post = update.get("channel_post")
 
     if channel_post:
@@ -453,7 +476,6 @@ def handle_update(update):
 
         return
 
-    # Footer buttons
     callback = update.get("callback_query")
 
     if callback:
@@ -477,7 +499,7 @@ def handle_update(update):
 
     text = message.get("text", "").strip()
 
-    # ================= PRIVATE BOT CHAT =================
+    # PRIVATE BOT CHAT
 
     if chat_type == "private":
 
@@ -513,7 +535,7 @@ def handle_update(update):
 
         return
 
-    # ================= GROUP SEARCH =================
+    # GROUP SEARCH
 
     if chat_type in ("group", "supergroup"):
 
