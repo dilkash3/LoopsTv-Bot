@@ -336,11 +336,12 @@ def deliver_file(chat_id, movie):
 
     method = methods.get(file_type, "sendDocument")
 
+    # Movie title is bold, including .mkv.
+    # No blank line between .mkv and -LoopsTv.
     safe_title = html.escape(movie["title"])
 
-    # Backup channel text appears in the file caption.
     caption = (
-        f"🎬 {safe_title}\n\n"
+        f"🎬 <b>{safe_title}</b>\n"
         "<b>-LoopsTv</b>\n"
         "<b>⚡️Join Backup channel 💪🏼</b>\n"
         f'<a href="{BACKUP_LINK}"><b>{BACKUP_LINK}</b></a>\n'
@@ -358,7 +359,7 @@ def deliver_file(chat_id, movie):
 
         message_id = result["result"]["message_id"]
 
-        # Warning is sent separately as a reply to the video.
+        # Warning message replies to the delivered video.
         warning_text = (
             "⚠️ ᴛʜɪꜱ ᴍᴏᴠɪᴇ ꜰɪʟᴇ/ᴠɪᴅᴇᴏ "
             "ᴡɪʟʟ ʙᴇ ᴅᴇʟᴇᴛᴇᴅ ɪɴ 5 ᴍɪɴᴜᴛᴇ\n\n"
@@ -373,7 +374,7 @@ def deliver_file(chat_id, movie):
             reply_to_message_id=message_id
         )
 
-        # Start 5-minute deletion timer for the file.
+        # Delete the delivered file after 5 minutes.
         threading.Thread(
             target=delete_later,
             args=(chat_id, message_id),
