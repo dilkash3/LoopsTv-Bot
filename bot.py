@@ -10,6 +10,7 @@ import psycopg
 from flask import Flask, request, jsonify
 from psycopg.rows import dict_row
 
+
 # ================= CONFIG =================
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -243,14 +244,7 @@ def create_search_result(query, results, user, elapsed):
             f'</b></a>'
         )
 
-        backup_text = (
-            "\n<b>-LoopsTv</b>"
-            "\n<b>⚡️Join Backup channel 💪🏼</b>"
-            f'\n<a href="{BACKUP_LINK}"><b>{BACKUP_LINK}</b></a>'
-            f'\n<a href="{BACKUP_LINK}"><b>{BACKUP_LINK}</b></a>'
-        )
-
-        movie_links.append(movie_link + backup_text)
+        movie_links.append(movie_link)
 
     return "\n".join(lines) + "\n\n".join(movie_links)
 
@@ -342,20 +336,44 @@ def deliver_file(chat_id, movie):
 
     method = methods.get(file_type, "sendDocument")
 
+    safe_title = html.escape(movie["title"])
+
+    # Backup channel text appears in the file caption.
+    caption = (
+        f"🎬 {safe_title}\n\n"
+        "<b>-LoopsTv</b>\n"
+        "<b>⚡️Join Backup channel 💪🏼</b>\n"
+        f'<a href="{BACKUP_LINK}"><b>{BACKUP_LINK}</b></a>\n'
+        f'<a href="{BACKUP_LINK}"><b>{BACKUP_LINK}</b></a>'
+    )
+
     result = tg(method, {
         "chat_id": chat_id,
         file_type: file_id,
-        "caption": (
-            f"🎬 {movie['title']}\n\n"
-            "⚠️ This file will be deleted after 5 minutes.\n"
-            "Please save it before the timer ends."
-        )
+        "caption": caption,
+        "parse_mode": "HTML"
     })
 
     if result.get("ok"):
 
         message_id = result["result"]["message_id"]
 
+        # Warning is sent separately as a reply to the video.
+        warning_text = (
+            "⚠️ ᴛʜɪꜱ ᴍᴏᴠɪᴇ ꜰɪʟᴇ/ᴠɪᴅᴇᴏ "
+            "ᴡɪʟʟ ʙᴇ ᴅᴇʟᴇᴛᴇᴅ ɪɴ 5 ᴍɪɴᴜᴛᴇ\n\n"
+            "ᴘʟᴇᴀꜱᴇ ꜰᴏʀᴡᴀʀᴅ ᴛʜɪꜱ ꜰɪʟᴇ "
+            "ᴛᴏ ꜱᴏᴍᴇᴡʜᴇʀᴇ ᴇʟꜱᴇ & "
+            "ꜱᴛᴀʀᴛ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ ᴛʜᴇʀᴇ"
+        )
+
+        send_text(
+            chat_id,
+            warning_text,
+            reply_to_message_id=message_id
+        )
+
+        # Start 5-minute deletion timer for the file.
         threading.Thread(
             target=delete_later,
             args=(chat_id, message_id),
