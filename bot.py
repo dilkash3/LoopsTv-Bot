@@ -23,6 +23,7 @@ WEBHOOK_PATH = "/telegram-webhook"
 WEBHOOK_SECRET = BOT_TOKEN.replace(":", "")
 
 BACKUP_LINK = "https://t.me/+1ayebiUkHWg2MmI1"
+HOW_TO_VERIFY_LINK = "https://t.me/How_opens/3"
 
 app = Flask(__name__)
 BOT_USERNAME = None
@@ -55,6 +56,25 @@ def init_db():
         """)
 
 
+def save_setting(key, value):
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO settings (key, value)
+            VALUES (%s, %s)
+            ON CONFLICT (key)
+            DO UPDATE SET value = EXCLUDED.value
+        """, (key, str(value)))
+
+
+def get_setting(key):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = %s",
+            (key,)
+        ).fetchone()
+        return row["value"] if row else None
+
+
 def save_movie(title, file_id, file_type, file_size):
     with db() as conn:
         row = conn.execute("""
@@ -63,7 +83,6 @@ def save_movie(title, file_id, file_type, file_size):
             VALUES (%s, %s, %s, %s)
             RETURNING id
         """, (title, file_id, file_type, file_size)).fetchone()
-
         return row["id"]
 
 
@@ -76,22 +95,11 @@ def get_movie(movie_id):
 
 
 def get_channel():
-    with db() as conn:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key = 'channel_id'"
-        ).fetchone()
-
-        return row["value"] if row else None
+    return get_setting("channel_id")
 
 
 def set_channel(chat_id):
-    with db() as conn:
-        conn.execute("""
-            INSERT INTO settings (key, value)
-            VALUES ('channel_id', %s)
-            ON CONFLICT (key)
-            DO UPDATE SET value = EXCLUDED.value
-        """, (str(chat_id),))
+    save_setting("channel_id", chat_id)
 
 
 # ================= TELEGRAM API =================
@@ -103,7 +111,6 @@ def tg(method, data=None):
             json=data or {},
             timeout=30
         )
-
         result = response.json()
 
         if not result.get("ok"):
@@ -144,16 +151,12 @@ def send_text(
 def format_size(size):
     if not size:
         return "Unknown size"
-
     if size >= 1024 ** 3:
         return f"{size / (1024 ** 3):.2f} GB"
-
     if size >= 1024 ** 2:
         return f"{size / (1024 ** 2):.2f} MB"
-
     if size >= 1024:
         return f"{size / 1024:.2f} KB"
-
     return f"{size} Bytes"
 
 
@@ -165,7 +168,6 @@ def clean_name(name):
 
 def search_movies(query):
     q = clean_name(query)
-
     if len(q) < 2:
         return []
 
@@ -175,10 +177,8 @@ def search_movies(query):
         ).fetchall()
 
     results = []
-
     for movie in rows:
         title = clean_name(movie["title"])
-
         if q == title or q in title or title in q:
             results.append(movie)
 
@@ -200,7 +200,6 @@ def get_bot_username():
 # ================= SEARCH RESULT DESIGN =================
 
 def create_search_result(query, results, user, elapsed):
-
     safe_query = html.escape(query)
 
     first_name = user.get("first_name", "User")
@@ -208,7 +207,6 @@ def create_search_result(query, results, user, elapsed):
     username = user.get("username")
 
     requested_by = f"{first_name} {last_name}".strip()
-
     if username:
         requested_by = username
 
@@ -228,78 +226,122 @@ def create_search_result(query, results, user, elapsed):
     movie_links = []
 
     for index, movie in enumerate(results, start=1):
-
-        movie_id = movie["id"]
+        link = f"https://t.me/{bot_username}?start={movie['id']}"
         title = html.escape(movie["title"])
         size = format_size(movie["file_size"])
 
-        link = (
-            f"https://t.me/{bot_username}"
-            f"?start={movie_id}"
-        )
-
-        movie_link = (
+        movie_links.append(
             f'<a href="{link}"><b>'
             f'{index}. [{size}] {title}'
             f'</b></a>'
         )
 
-        movie_links.append(movie_link)
-
     return "\n".join(lines) + "\n\n".join(movie_links)
 
-
-# ================= FOOTER BUTTONS =================
 
 def footer_keyboard():
     return {
         "inline_keyboard": [
             [
-                {
-                    "text": "REMOVE ADS",
-                    "callback_data": "coming_soon"
-                },
-                {
-                    "text": "SEND ALL",
-                    "callback_data": "coming_soon"
-                }
+                {"text": "REMOVE ADS", "callback_data": "coming_soon"},
+                {"text": "SEND ALL", "callback_data": "coming_soon"}
             ],
             [
-                {
-                    "text": "QUALITY",
-                    "callback_data": "coming_soon"
-                },
-                {
-                    "text": "LANGUAGE",
-                    "callback_data": "coming_soon"
-                },
-                {
-                    "text": "SEASON",
-                    "callback_data": "coming_soon"
-                }
+                {"text": "QUALITY", "callback_data": "coming_soon"},
+                {"text": "LANGUAGE", "callback_data": "coming_soon"},
+                {"text": "SEASON", "callback_data": "coming_soon"}
             ],
             [
-                {
-                    "text": "≪ BACK",
-                    "callback_data": "coming_soon"
-                },
-                {
-                    "text": "1",
-                    "callback_data": "coming_soon"
-                },
-                {
-                    "text": "NEXT ≫",
-                    "callback_data": "coming_soon"
-                }
+                {"text": "≪ BACK", "callback_data": "coming_soon"},
+                {"text": "1", "callback_data": "coming_soon"},
+                {"text": "NEXT ≫", "callback_data": "coming_soon"}
             ]
         ]
     }
 
 
+# ================= VERIFICATION =================
+
+def verification_keyboard(movie_id, user_id):
+    return {
+        "inline_keyboard": [
+            [{
+                "text": "💐 Click here to verify 💐",
+                "callback_data": f"verify:{movie_id}:{user_id}"
+            }],
+            [{
+                "text": "⁉️ How to verify ⁉️",
+                "url": HOW_TO_VERIFY_LINK
+            }]
+        ]
+    }
+
+
+def get_user_name(user):
+    name = user.get("first_name", "User")
+    if user.get("last_name"):
+        name += " " + user["last_name"]
+    return html.escape(name)
+
+
+def send_verification(chat_id, movie_id, user):
+    name = get_user_name(user)
+
+    message = (
+        f"👋 Hello {name},\n\n"
+        "Your daily verification is pending. "
+        "Click Verify below to unlock unlimited access "
+        "until your next verification cycle.\n\n"
+        "<b>Progress: 1/3 ✓</b>\n\n"
+        "🚀 Want instant access to direct files without "
+        "verifying? Upgrade to our Premium Service today."
+    )
+
+    return send_text(
+        chat_id,
+        message,
+        verification_keyboard(movie_id, user["id"]),
+        parse_mode="HTML"
+    )
+
+
+def send_verified_message(chat_id, movie_id, user_id):
+    verified_image = get_setting("verified_image")
+
+    message = (
+        f"👋 HEY {html.escape(str(user_id))},\n\n"
+        "<b>YOU HAVE COMPLETED THE 1ST VERIFICATION ✓</b>\n\n"
+        "<b>NOW YOU HAVE UNLIMITED ACCESS FOR NEXT "
+        "VERIFICATION.</b>"
+    )
+
+    keyboard = {
+        "inline_keyboard": [[{
+            "text": "✅ CLICK HERE TO GET FILE ✅",
+            "callback_data": f"get:{movie_id}:{user_id}"
+        }]]
+    }
+
+    if verified_image:
+        return tg("sendPhoto", {
+            "chat_id": chat_id,
+            "photo": verified_image,
+            "caption": message,
+            "parse_mode": "HTML",
+            "reply_markup": keyboard
+        })
+
+    return send_text(
+        chat_id,
+        "⚠️ Verified image not configured yet.\n\n" + message,
+        keyboard,
+        parse_mode="HTML"
+    )
+
+
 # ================= FILE DELIVERY =================
 
 def delete_later(chat_id, message_id):
-
     time.sleep(300)
 
     result = tg("deleteMessage", {
@@ -308,22 +350,17 @@ def delete_later(chat_id, message_id):
     })
 
     if result.get("ok"):
-
         send_text(
             chat_id,
-            (
-                "ʏᴏᴜʀ ᴀʟʟ ᴠɪᴅᴇᴏꜱ/ꜰɪʟᴇꜱ "
-                "ᴀʀᴇ ᴅᴇʟᴇᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ !\n"
-                "ᴋɪɴᴅʟʏ ꜱᴇᴀʀᴄʜ ᴀɢᴀɪɴ"
-            )
+            "ʏᴏᴜʀ ᴀʟʟ ᴠɪᴅᴇᴏꜱ/ꜰɪʟᴇꜱ "
+            "ᴀʀᴇ ᴅᴇʟᴇᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ !\n"
+            "ᴋɪɴᴅʟʏ ꜱᴇᴀʀᴄʜ ᴀɢᴀɪɴ"
         )
-
     else:
         print("File deletion failed:", result)
 
 
 def deliver_file(chat_id, movie):
-
     file_type = movie["file_type"]
     file_id = movie["file_id"]
 
@@ -335,9 +372,6 @@ def deliver_file(chat_id, movie):
     }
 
     method = methods.get(file_type, "sendDocument")
-
-    # Movie title is bold, including .mkv.
-    # No blank line between .mkv and -LoopsTv.
     safe_title = html.escape(movie["title"])
 
     caption = (
@@ -356,10 +390,8 @@ def deliver_file(chat_id, movie):
     })
 
     if result.get("ok"):
-
         message_id = result["result"]["message_id"]
 
-        # Warning message replies to the delivered video.
         warning_text = (
             "⚠️ ᴛʜɪꜱ ᴍᴏᴠɪᴇ ꜰɪʟᴇ/ᴠɪᴅᴇᴏ "
             "ᴡɪʟʟ ʙᴇ ᴅᴇʟᴇᴛᴇᴅ ɪɴ 5 ᴍɪɴᴜᴛᴇ\n\n"
@@ -374,7 +406,6 @@ def deliver_file(chat_id, movie):
             reply_to_message_id=message_id
         )
 
-        # Delete the delivered file after 5 minutes.
         threading.Thread(
             target=delete_later,
             args=(chat_id, message_id),
@@ -391,15 +422,22 @@ def deliver_file(chat_id, movie):
 # ================= ADMIN UPLOAD =================
 
 def receive_upload(message):
-
     user = message.get("from", {})
     chat = message.get("chat", {})
     chat_id = chat.get("id")
 
-    if user.get("id") != ADMIN_ID:
+    if user.get("id") != ADMIN_ID or chat.get("type") != "private":
         return
 
-    if chat.get("type") != "private":
+    # Save the verified image separately.
+    if message.get("photo") and message.get("caption", "").strip() == "/setverifiedimage":
+        image_file_id = message["photo"][-1]["file_id"]
+        save_setting("verified_image", image_file_id)
+
+        send_text(
+            chat_id,
+            "✅ Verified image saved successfully!"
+        )
         return
 
     media = None
@@ -441,9 +479,7 @@ def receive_upload(message):
         file_size
     )
 
-    bot_username = get_bot_username()
-    link = f"https://t.me/{bot_username}?start={movie_id}"
-
+    link = f"https://t.me/{get_bot_username()}?start={movie_id}"
     channel_id = get_channel()
 
     if channel_id:
@@ -454,12 +490,10 @@ def receive_upload(message):
                 f"📦 Size: {format_size(file_size)}"
             ),
             {
-                "inline_keyboard": [[
-                    {
-                        "text": "📥 GET FILE",
-                        "url": link
-                    }
-                ]]
+                "inline_keyboard": [[{
+                    "text": "📥 GET FILE",
+                    "url": link
+                }]]
             },
             parse_mode="HTML"
         )
@@ -475,73 +509,131 @@ def receive_upload(message):
     )
 
 
-# ================= UPDATE HANDLER =================
+# ================= CALLBACK HANDLER =================
 
-def handle_update(update):
+def handle_callback(callback):
+    data = callback.get("data", "")
+    user = callback.get("from", {})
+    user_id = user.get("id")
+    chat_id = callback.get("message", {}).get("chat", {}).get("id")
 
-    channel_post = update.get("channel_post")
-
-    if channel_post:
-
-        text = channel_post.get("text", "").strip()
-
-        if text == "/setchannel":
-            set_channel(channel_post["chat"]["id"])
-
-            send_text(
-                channel_post["chat"]["id"],
-                "✅ LoopsTV Channel Connected Successfully!"
-            )
-
-        return
-
-    callback = update.get("callback_query")
-
-    if callback:
+    if data == "coming_soon":
         tg("answerCallbackQuery", {
             "callback_query_id": callback["id"],
             "text": "Coming soon!"
         })
         return
 
-    message = update.get("message")
+    parts = data.split(":")
 
+    if len(parts) != 3:
+        tg("answerCallbackQuery", {
+            "callback_query_id": callback["id"],
+            "text": "Invalid request."
+        })
+        return
+
+    action, movie_id, owner_id = parts
+
+    if not movie_id.isdigit() or not owner_id.isdigit():
+        return
+
+    movie_id = int(movie_id)
+    owner_id = int(owner_id)
+
+    if user_id != owner_id:
+        tg("answerCallbackQuery", {
+            "callback_query_id": callback["id"],
+            "text": "This button is not for you."
+        })
+        return
+
+    if action == "verify":
+        tg("answerCallbackQuery", {
+            "callback_query_id": callback["id"],
+            "text": "Demo verification completed!"
+        })
+
+        send_verified_message(chat_id, movie_id, user_id)
+        return
+
+    if action == "get":
+        tg("answerCallbackQuery", {
+            "callback_query_id": callback["id"],
+            "text": "Sending your file..."
+        })
+
+        movie = get_movie(movie_id)
+
+        if movie:
+            deliver_file(chat_id, movie)
+        else:
+            send_text(chat_id, "❌ File not found.")
+
+        return
+
+
+# ================= UPDATE HANDLER =================
+
+def handle_update(update):
+    channel_post = update.get("channel_post")
+
+    if channel_post:
+        text = channel_post.get("text", "").strip()
+
+        if text == "/setchannel":
+            set_channel(channel_post["chat"]["id"])
+            send_text(
+                channel_post["chat"]["id"],
+                "✅ LoopsTV Channel Connected Successfully!"
+            )
+        return
+
+    callback = update.get("callback_query")
+    if callback:
+        handle_callback(callback)
+        return
+
+    message = update.get("message")
     if not message:
         return
 
     chat = message.get("chat", {})
     chat_id = chat.get("id")
     chat_type = chat.get("type")
-
     user = message.get("from", {})
     user_id = user.get("id")
-
     text = message.get("text", "").strip()
 
     # PRIVATE BOT CHAT
 
     if chat_type == "private":
 
-        if text.startswith("/start"):
+        # Set verified image with a photo captioned /setverifiedimage.
+        if user_id == ADMIN_ID and message.get("photo"):
+            if message.get("caption", "").strip() == "/setverifiedimage":
+                receive_upload(message)
+                return
 
+        if text.startswith("/start"):
             parts = text.split(maxsplit=1)
 
             if len(parts) == 2 and parts[1].isdigit():
-
-                movie = get_movie(int(parts[1]))
+                movie_id = int(parts[1])
+                movie = get_movie(movie_id)
 
                 if movie:
-                    deliver_file(chat_id, movie)
+                    send_verification(chat_id, movie_id, user)
                 else:
                     send_text(chat_id, "❌ File not found.")
-
             else:
                 send_text(
                     chat_id,
                     "👋 Welcome to LoopsTV!\n\n"
-                    "Send a movie file here to upload it (Admin only)."
+                    "Send a movie file here to upload it (Admin only).\n\n"
+                    "To set verified image, send the image with caption:\n"
+                    "/setverifiedimage"
                 )
-
             return
 
         if user_id == ADMIN_ID and (
@@ -557,20 +649,15 @@ def handle_update(update):
     # GROUP SEARCH
 
     if chat_type in ("group", "supergroup"):
-
         if not text or text.startswith("/"):
             return
 
         start_time = time.time()
-
         results = search_movies(text)
-
         elapsed = time.time() - start_time
-
         reply_id = message.get("message_id")
 
         if results:
-
             result_text = create_search_result(
                 text,
                 results,
@@ -587,7 +674,6 @@ def handle_update(update):
             )
 
         else:
-
             no_match_text = (
                 f"😔 ꜱᴏʀʀʏ, ɴᴏ ᴍᴀᴛᴄʜ ꜰᴏᴜɴᴅ ꜰᴏʀ: "
                 f"{html.escape(text)}\n\n"
@@ -616,7 +702,6 @@ def home():
 
 @app.route(WEBHOOK_PATH, methods=["POST"])
 def webhook():
-
     secret = request.headers.get(
         "X-Telegram-Bot-Api-Secret-Token", ""
     )
