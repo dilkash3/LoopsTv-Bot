@@ -2,16 +2,21 @@
 import os
 import re
 import time
-import threading
+import uuid
 import html
+import threading
 import requests
 import psycopg
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from flask import Flask, request, jsonify
 from psycopg.rows import dict_row
 
 
-# ================= CONFIG =================
+# ==================================================
+# CONFIG
+# ==================================================
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
@@ -25,18 +30,29 @@ WEBHOOK_SECRET = BOT_TOKEN.replace(":", "")
 BACKUP_LINK = "https://t.me/+1ayebiUkHWg2MmI1"
 HOW_TO_VERIFY_LINK = "https://t.me/How_opens/3"
 
-app = Flask(__name__)
 BOT_USERNAME = None
+IST = ZoneInfo("Asia/Kolkata")
+
+PAGE_SIZE = 10
+DELETE_AFTER_SECONDS = 300
+
+app = Flask(__name__)
 
 
-# ================= DATABASE =================
+# ==================================================
+# DATABASE
+# ==================================================
 
 def db():
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+    return psycopg.connect(
+        DATABASE_URL,
+        row_factory=dict_row
+    )
 
 
 def init_db():
     with db() as conn:
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS movies (
                 id SERIAL PRIMARY KEY,
@@ -54,6 +70,39 @@ def init_db():
                 value TEXT NOT NULL
             )
         """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_verifications (
+                user_id BIGINT PRIMARY KEY,
+                verified_date DATE NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS search_sessions (
+                token TEXT PRIMARY KEY,
+                chat_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
+                query TEXT NOT NULL,
+                language TEXT DEFAULT '',
+                quality TEXT DEFAULT '',
+                season TEXT DEFAULT '',
+                page INTEGER DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS movies_title_idx
+            ON movies (id DESC)
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS search_sessions_created_idx
+            ON search_sessions (created_at)
+        """)
+
+    print("Database initialized successfully.")
 
 
 def save_setting(key, value):
@@ -83,7 +132,12 @@ def save_movie(title, file_id, file_type, file_size):
             (title, file_id, file_type, file_size)
             VALUES (%s, %s, %s, %s)
             RETURNING id
-        """, (title, file_id, file_type, file_size)).fetchone()
+        """, (
+            title,
+            file_id,
+            file_type,
+            file_size
+        )).fetchone()
 
         return row["id"]
 
@@ -104,7 +158,111 @@ def set_channel(chat_id):
     save_setting("channel_id", chat_id)
 
 
-# ================= TELEGRAM API =================
+# ==================================================
+# DAILY VERIFICATION
+# ==================================================
+
+def today_ist():
+    return datetime.now(IST).date()
+
+
+def is_user_verified(user_id):
+    with db() as conn:
+        row = conn.execute("""
+            SELECT verified_date
+            FROM user_verifications
+            WHERE user_id = %s
+        """, (user_id,)).fetchone()
+
+    if not row:
+        return False
+
+    return row["verified_date"] == today_ist()
+
+
+def save_user_verification(user_id):
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO user_verifications
+            (user_id, verified_date)
+            VALUES (%s, %s)
+            ON CONFLICT (user_id)
+            DO UPDATE SET verified_date = EXCLUDED.verified_date
+        """, (
+            user_id,
+            today_ist()
+        ))
+
+
+# ==================================================
+# SEARCH SESSION
+# ==================================================
+
+def create_search_session(chat_id, user_id, query):
+    token = uuid.uuid4().hex[:10]
+
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO search_sessions
+            (token, chat_id, user_id, query)
+            VALUES (%s, %s, %s, %s)
+        """, (
+            token,
+            chat_id,
+            user_id,
+            query
+        ))
+
+    return token
+
+
+def get_search_session(token):
+    with db() as conn:
+        return conn.execute("""
+            SELECT *
+            FROM search_sessions
+            WHERE token = %s
+        """, (token,)).fetchone()
+
+
+def update_search_session(token, **fields):
+    allowed = {
+        "language",
+        "quality",
+        "season",
+        "page"
+    }
+
+    fields = {
+        key: value
+        for key, value in fields.items()
+        if key in allowed
+    }
+
+    if not fields:
+        return
+
+    assignments = ", ".join(
+        f"{key} = %s" for key in fields
+    )
+
+    values = list(fields.values())
+    values.append(token)
+
+    with db() as conn:
+        conn.execute(
+            f"""
+            UPDATE search_sessions
+            SET {assignments}
+            WHERE token = %s
+            """,
+            values
+        )
+
+
+# ==================================================
+# TELEGRAM API
+# ==================================================
 
 def tg(method, data=None):
     try:
@@ -151,6 +309,27 @@ def send_text(
     return tg("sendMessage", data)
 
 
+def answer_callback(callback_id, text=""):
+    return tg("answerCallbackQuery", {
+        "callback_query_id": callback_id,
+        "text": text
+    })
+
+
+def edit_search_message(chat_id, message_id, text, keyboard):
+    return tg("editMessageText", {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "reply_markup": keyboard
+    })
+
+
+# ==================================================
+# BASIC HELPERS
+# ==================================================
+
 def format_size(size):
     if not size:
         return "Unknown size"
@@ -173,43 +352,206 @@ def clean_name(name):
     return " ".join(name.split())
 
 
-def search_movies(query):
+def get_bot_username():
+    global BOT_USERNAME
+
+    if not BOT_USERNAME:
+        info = tg("getMe").get("result", {})
+        BOT_USERNAME = info.get(
+            "username",
+            "LoopsTv_Bot"
+        )
+
+    return BOT_USERNAME
+
+
+def get_user_name(user):
+    name = user.get("first_name") or "User"
+
+    if user.get("last_name"):
+        name += " " + user["last_name"]
+
+    return html.escape(name)
+
+
+def user_mention(user):
+    name = get_user_name(user)
+    user_id = user.get("id")
+
+    return f'<a href="tg://user?id={user_id}">{name}</a>'
+
+
+# ==================================================
+# LANGUAGE DETECTION
+# ==================================================
+
+LANGUAGE_OPTIONS = [
+    ("Hindi", "hindi"),
+    ("English", "english"),
+    ("Bengali", "bengali"),
+    ("Tamil", "tamil"),
+    ("Telugu", "telugu"),
+    ("Marathi", "marathi"),
+    ("Malayalam", "malayalam"),
+    ("Kannada", "kannada"),
+    ("Dual Audio", "dual")
+]
+
+
+def detect_language(title):
+    name = clean_name(title)
+
+    if (
+        "dual audio" in name
+        or "dualaudio" in name
+        or "dual" in name
+    ):
+        return "dual"
+
+    language_words = {
+        "hindi": [
+            "hindi", "hin"
+        ],
+        "english": [
+            "english", "eng"
+        ],
+        "bengali": [
+            "bengali", "bangla"
+        ],
+        "tamil": [
+            "tamil", "tam"
+        ],
+        "telugu": [
+            "telugu", "tel"
+        ],
+        "marathi": [
+            "marathi", "mar"
+        ],
+        "malayalam": [
+            "malayalam", "mal"
+        ],
+        "kannada": [
+            "kannada", "kan"
+        ]
+    }
+
+    words = set(name.split())
+
+    for language, aliases in language_words.items():
+        if any(alias in words for alias in aliases):
+            return language
+
+    return ""
+
+
+# ==================================================
+# QUALITY DETECTION
+# ==================================================
+
+QUALITY_OPTIONS = [
+    ("480p", "480p"),
+    ("720p", "720p"),
+    ("1080p", "1080p"),
+    ("2160p / 4K", "2160p")
+]
+
+
+def detect_quality(title):
+    name = title.lower()
+
+    if "2160p" in name or "4k" in name:
+        return "2160p"
+
+    if "1080p" in name:
+        return "1080p"
+
+    if "720p" in name:
+        return "720p"
+
+    if "480p" in name:
+        return "480p"
+
+    return ""
+
+
+# ==================================================
+# SEASON DETECTION
+# ==================================================
+
+def detect_season(title):
+    match = re.search(
+        r"(?:season[\s._-]*|s)(0?[1-9]|1[0-2])",
+        title,
+        re.IGNORECASE
+    )
+
+    if not match:
+        return ""
+
+    number = int(match.group(1))
+
+    return f"S{number:02d}"
+
+
+# ==================================================
+# MOVIE SEARCH
+# ==================================================
+
+def search_movies(query, language="", quality="", season=""):
     q = clean_name(query)
 
     if len(q) < 2:
         return []
 
     with db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM movies ORDER BY id DESC LIMIT 500"
-        ).fetchall()
+        rows = conn.execute("""
+            SELECT *
+            FROM movies
+            ORDER BY id DESC
+            LIMIT 1000
+        """).fetchall()
 
     results = []
 
     for movie in rows:
         title = clean_name(movie["title"])
 
-        if q == title or q in title or title in q:
-            results.append(movie)
+        if not (
+            q == title
+            or q in title
+            or title in q
+        ):
+            continue
 
-    return results[:10]
+        if language:
+            if detect_language(movie["title"]) != language:
+                continue
+
+        if quality:
+            if detect_quality(movie["title"]) != quality:
+                continue
+
+        if season:
+            if detect_season(movie["title"]) != season:
+                continue
+
+        results.append(movie)
+
+    return results
 
 
-# ================= BOT USERNAME =================
+# ==================================================
+# SEARCH RESULT DESIGN
+# ==================================================
 
-def get_bot_username():
-    global BOT_USERNAME
-
-    if not BOT_USERNAME:
-        info = tg("getMe").get("result", {})
-        BOT_USERNAME = info.get("username", "LoopsTv_Bot")
-
-    return BOT_USERNAME
-
-
-# ================= SEARCH RESULT DESIGN =================
-
-def create_search_result(query, results, user, elapsed):
+def create_search_result(
+    query,
+    results,
+    user,
+    elapsed,
+    page=1,
+    total_pages=1
+):
     safe_query = html.escape(query)
 
     first_name = user.get("first_name", "User")
@@ -234,10 +576,18 @@ def create_search_result(query, results, user, elapsed):
     ]
 
     bot_username = get_bot_username()
+
     movie_links = []
 
-    for index, movie in enumerate(results, start=1):
-        link = f"https://t.me/{bot_username}?start={movie['id']}"
+    for index, movie in enumerate(
+        results,
+        start=((page - 1) * PAGE_SIZE) + 1
+    ):
+        link = (
+            f"https://t.me/{bot_username}"
+            f"?start={movie['id']}"
+        )
+
         title = html.escape(movie["title"])
         size = format_size(movie["file_size"])
 
@@ -247,73 +597,233 @@ def create_search_result(query, results, user, elapsed):
             f'</b></a>'
         )
 
-    return "\n".join(lines) + "\n\n".join(movie_links)
+    if movie_links:
+        lines.append("\n\n".join(movie_links))
+    else:
+        lines.append("❌ NO FILES FOUND")
+
+    lines.extend([
+        "",
+        f"<b>Page {page}/{total_pages}</b>"
+    ])
+
+    return "\n".join(lines)
 
 
-def footer_keyboard():
+# ==================================================
+# FOOTER KEYBOARD
+# ==================================================
+
+def footer_keyboard(token, page=1, total_pages=1):
+    bot_username = get_bot_username()
+
+    send_all_link = (
+        f"https://t.me/{bot_username}"
+        f"?start=all_{token}"
+    )
+
+    remove_ads_link = (
+        f"https://t.me/{bot_username}"
+        f"?start=removeads"
+    )
+
+    previous_page = max(1, page - 1)
+    next_page = min(total_pages, page + 1)
+
     return {
         "inline_keyboard": [
             [
                 {
                     "text": "REMOVE ADS",
-                    "callback_data": "coming_soon"
+                    "url": remove_ads_link
                 },
                 {
                     "text": "SEND ALL",
-                    "callback_data": "coming_soon"
+                    "url": send_all_link
                 }
             ],
             [
                 {
                     "text": "QUALITY",
-                    "callback_data": "coming_soon"
+                    "callback_data": f"qualitymenu:{token}"
                 },
                 {
                     "text": "LANGUAGE",
-                    "callback_data": "coming_soon"
+                    "callback_data": f"langmenu:{token}"
                 },
                 {
                     "text": "SEASON",
-                    "callback_data": "coming_soon"
+                    "callback_data": f"seasonmenu:{token}"
                 }
             ],
             [
                 {
                     "text": "≪ BACK",
-                    "callback_data": "coming_soon"
+                    "callback_data": f"page:{token}:{previous_page}"
                 },
                 {
-                    "text": "1",
-                    "callback_data": "coming_soon"
+                    "text": f"{page}/{total_pages}",
+                    "callback_data": f"page:{token}:{page}"
                 },
                 {
                     "text": "NEXT ≫",
-                    "callback_data": "coming_soon"
+                    "callback_data": f"page:{token}:{next_page}"
                 }
             ]
         ]
     }
 
 
-# ================= USER NAME =================
+# ==================================================
+# RENDER SEARCH SESSION
+# ==================================================
 
-def get_user_name(user):
-    name = user.get("first_name") or "User"
+def render_search_session(token, callback_message=None):
+    session = get_search_session(token)
 
-    if user.get("last_name"):
-        name += " " + user["last_name"]
+    if not session:
+        return
 
-    return html.escape(name)
+    query = session["query"]
+    page = max(1, int(session["page"]))
+
+    all_results = search_movies(
+        query,
+        session["language"],
+        session["quality"],
+        session["season"]
+    )
+
+    total_results = len(all_results)
+    total_pages = max(
+        1,
+        (total_results + PAGE_SIZE - 1) // PAGE_SIZE
+    )
+
+    page = min(page, total_pages)
+
+    start = (page - 1) * PAGE_SIZE
+    results = all_results[start:start + PAGE_SIZE]
+
+    update_search_session(
+        token,
+        page=page
+    )
+
+    user = {
+        "id": session["user_id"],
+        "first_name": "User"
+    }
+
+    elapsed = 0.00
+
+    result_text = create_search_result(
+        query,
+        results,
+        user,
+        elapsed,
+        page,
+        total_pages
+    )
+
+    keyboard = footer_keyboard(
+        token,
+        page,
+        total_pages
+    )
+
+    if callback_message:
+        edit_search_message(
+            callback_message["chat"]["id"],
+            callback_message["message_id"],
+            result_text,
+            keyboard
+        )
+
+    return result_text, keyboard
 
 
-def user_mention(user):
-    name = get_user_name(user)
-    user_id = user.get("id")
+# ==================================================
+# FILTER MENUS
+# ==================================================
 
-    return f'<a href="tg://user?id={user_id}">{name}</a>'
+def language_keyboard(token):
+    buttons = []
+
+    for name, value in LANGUAGE_OPTIONS:
+        buttons.append([{
+            "text": name,
+            "callback_data": f"lang:{token}:{value}"
+        }])
+
+    buttons.append([{
+        "text": "CLEAR LANGUAGE",
+        "callback_data": f"lang:{token}:clear"
+    }])
+
+    buttons.append([{
+        "text": "≪ BACK TO RESULTS",
+        "callback_data": f"back:{token}"
+    }])
+
+    return {
+        "inline_keyboard": buttons
+    }
 
 
-# ================= VERIFICATION =================
+def quality_keyboard(token):
+    buttons = []
+
+    for name, value in QUALITY_OPTIONS:
+        buttons.append([{
+            "text": name,
+            "callback_data": f"quality:{token}:{value}"
+        }])
+
+    buttons.append([{
+        "text": "CLEAR QUALITY",
+        "callback_data": f"quality:{token}:clear"
+    }])
+
+    buttons.append([{
+        "text": "≪ BACK TO RESULTS",
+        "callback_data": f"back:{token}"
+    }])
+
+    return {
+        "inline_keyboard": buttons
+    }
+
+
+def season_keyboard(token):
+    buttons = []
+
+    for number in range(1, 13):
+        season = f"S{number:02d}"
+
+        buttons.append([{
+            "text": f"Season {number:02d}",
+            "callback_data": f"season:{token}:{season}"
+        }])
+
+    buttons.append([{
+        "text": "CLEAR SEASON",
+        "callback_data": f"season:{token}:clear"
+    }])
+
+    buttons.append([{
+        "text": "≪ BACK TO RESULTS",
+        "callback_data": f"back:{token}"
+    }])
+
+    return {
+        "inline_keyboard": buttons
+    }
+
+
+# ==================================================
+# VERIFICATION KEYBOARD
+# ==================================================
 
 def verification_keyboard(movie_id, user_id):
     return {
@@ -329,6 +839,25 @@ def verification_keyboard(movie_id, user_id):
         ]
     }
 
+
+def verification_all_keyboard(token, user_id):
+    return {
+        "inline_keyboard": [
+            [{
+                "text": "♻️ CLICK HERE TO VERIFY ♻️",
+                "callback_data": f"verifyall:{token}:{user_id}"
+            }],
+            [{
+                "text": "⁉️ HOW TO VERIFY ⁉️",
+                "url": HOW_TO_VERIFY_LINK
+            }]
+        ]
+    }
+
+
+# ==================================================
+# SEND VERIFICATION
+# ==================================================
 
 def send_verification(chat_id, movie_id, user):
     mention = user_mention(user)
@@ -364,462 +893,10 @@ def send_verification(chat_id, movie_id, user):
     )
 
 
-def send_verified_message(chat_id, movie_id, user):
-    verified_image = get_setting("verified_image")
-
-    user_id = user["id"]
+def send_verification_all(chat_id, token, user):
     mention = user_mention(user)
 
     message = (
-        f"👋 <b><i>ʜᴇʏ {mention},</i></b>\n\n"
-
+        f"👋 <b><i>ʜᴇʟʟᴏ {mention},</i></b>\n\n"
         "<b><i>"
-        "ʏᴏᴜ ʜᴀᴠᴇ ᴄᴏᴍᴘʟᴇᴛᴇᴅ "
-        "ᴛʜᴇ 1ꜱᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ✓"
-        "</i></b>\n\n"
-
-        "<b><i>"
-        "ɴᴏᴡ ʏᴏᴜ ʜᴀᴠᴇ ᴜɴʟɪᴍɪᴛᴇᴅ "
-        "ᴀᴄᴄᴇꜱꜱ ꜰᴏʀ ɴᴇxᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ."
-        "</i></b>"
-    )
-
-    keyboard = {
-        "inline_keyboard": [[{
-            "text": "✅ CLICK HERE TO GET FILE ✅",
-            "callback_data": f"get:{movie_id}:{user_id}"
-        }]]
-    }
-
-    if verified_image:
-        return tg("sendPhoto", {
-            "chat_id": chat_id,
-            "photo": verified_image,
-            "caption": message,
-            "parse_mode": "HTML",
-            "reply_markup": keyboard
-        })
-
-    return send_text(
-        chat_id,
-        "⚠️ Verified image not configured yet.\n\n" + message,
-        keyboard,
-        parse_mode="HTML"
-    )
-
-
-# ================= AUTO DELETE =================
-
-def delete_later(chat_id, message_ids):
-    time.sleep(300)
-
-    file_message_id = message_ids[0]
-    file_deleted = False
-
-    for message_id in set(message_ids):
-        if not message_id:
-            continue
-
-        result = tg("deleteMessage", {
-            "chat_id": chat_id,
-            "message_id": message_id
-        })
-
-        if result.get("ok"):
-            print(f"Message {message_id} deleted successfully.")
-
-            if message_id == file_message_id:
-                file_deleted = True
-
-        else:
-            print(
-                f"Message {message_id} deletion failed:",
-                result
-            )
-
-    if file_deleted:
-        send_text(
-            chat_id,
-            "ʏᴏᴜʀ ᴀʟʟ ᴠɪᴅᴇᴏꜱ/ꜰɪʟᴇꜱ "
-            "ᴀʀᴇ ᴅᴇʟᴇᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ !\n"
-            "ᴋɪɴᴅʟʏ ꜱᴇᴀʀᴄʜ ᴀɢᴀɪɴ"
-        )
-
-
-# ================= FILE DELIVERY =================
-
-def deliver_file(chat_id, movie, verified_message_id=None):
-    file_type = movie["file_type"]
-    file_id = movie["file_id"]
-
-    methods = {
-        "document": "sendDocument",
-        "video": "sendVideo",
-        "audio": "sendAudio",
-        "photo": "sendPhoto"
-    }
-
-    method = methods.get(file_type, "sendDocument")
-    safe_title = html.escape(movie["title"])
-
-    caption = (
-        f"🎬 <b>{safe_title}</b>\n"
-        "<b>-LoopsTv</b>\n"
-        "<b>⚡️Join Backup channel 💪🏼</b>\n"
-        f'<a href="{BACKUP_LINK}"><b>{BACKUP_LINK}</b></a>\n'
-        f'<a href="{BACKUP_LINK}"><b>{BACKUP_LINK}</b></a>'
-    )
-
-    result = tg(method, {
-        "chat_id": chat_id,
-        file_type: file_id,
-        "caption": caption,
-        "parse_mode": "HTML"
-    })
-
-    if result.get("ok"):
-        file_message_id = result["result"]["message_id"]
-
-        warning_text = (
-            "⚠️ ᴛʜɪꜱ ᴍᴏᴠɪᴇ ꜰɪʟᴇ/ᴠɪᴅᴇᴏ "
-            "ᴡɪʟʟ ʙᴇ ᴅᴇʟᴇᴛᴇᴅ ɪɴ 5 ᴍɪɴᴜᴛᴇ\n\n"
-            "ᴘʟᴇᴀꜱᴇ ᴘᴏʀᴡᴀʀᴅ ᴛʜɪꜱ ꜰɪʟᴇ "
-            "ᴛᴏ ꜱᴏᴍᴇᴡʜᴇʀᴇ ᴇʟꜱᴇ & "
-            "ꜱᴛᴀʀᴛ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ ᴛʜᴇʀᴇ"
-        )
-
-        warning_result = send_text(
-            chat_id,
-            warning_text,
-            reply_to_message_id=file_message_id
-        )
-
-        warning_message_id = None
-
-        if warning_result.get("ok"):
-            warning_message_id = warning_result["result"]["message_id"]
-
-        messages_to_delete = [
-            file_message_id,
-            warning_message_id,
-            verified_message_id
-        ]
-
-        threading.Thread(
-            target=delete_later,
-            args=(chat_id, messages_to_delete),
-            daemon=True
-        ).start()
-
-    else:
-        send_text(
-            chat_id,
-            "Sorry, file delivery failed. Please try again."
-        )
-
-
-# ================= ADMIN UPLOAD =================
-
-def receive_upload(message):
-    user = message.get("from", {})
-    chat = message.get("chat", {})
-    chat_id = chat.get("id")
-
-    if user.get("id") != ADMIN_ID or chat.get("type") != "private":
-        return
-
-    if (
-        message.get("photo")
-        and message.get("caption", "").strip() == "/setverifiedimage"
-    ):
-        image_file_id = message["photo"][-1]["file_id"]
-
-        save_setting("verified_image", image_file_id)
-
-        send_text(
-            chat_id,
-            "✅ Verified image saved successfully!"
-        )
-        return
-
-    media = None
-    file_type = None
-    title = None
-    file_size = 0
-
-    if message.get("document"):
-        media = message["document"]
-        file_type = "document"
-        title = media.get("file_name", "Movie")
-        file_size = media.get("file_size", 0)
-
-    elif message.get("video"):
-        media = message["video"]
-        file_type = "video"
-        title = media.get("file_name") or "Video"
-        file_size = media.get("file_size", 0)
-
-    elif message.get("audio"):
-        media = message["audio"]
-        file_type = "audio"
-        title = media.get("file_name") or "Audio"
-        file_size = media.get("file_size", 0)
-
-    elif message.get("photo"):
-        media = message["photo"][-1]
-        file_type = "photo"
-        title = "Photo"
-        file_size = media.get("file_size", 0)
-
-    if not media:
-        return
-
-    movie_id = save_movie(
-        title,
-        media["file_id"],
-        file_type,
-        file_size
-    )
-
-    link = f"https://t.me/{get_bot_username()}?start={movie_id}"
-    channel_id = get_channel()
-
-    if channel_id:
-        send_text(
-            channel_id,
-            (
-                f"🎬 {html.escape(title)}\n"
-                f"📦 Size: {format_size(file_size)}"
-            ),
-            {
-                "inline_keyboard": [[{
-                    "text": "📥 GET FILE",
-                    "url": link
-                }]]
-            },
-            parse_mode="HTML"
-        )
-
-    send_text(
-        chat_id,
-        (
-            "✅ FILE SAVED SUCCESSFULLY\n\n"
-            f"🎬 {title}\n"
-            f"🆔 ID: {movie_id}\n"
-            f"📦 Size: {format_size(file_size)}"
-        )
-    )
-
-
-# ================= CALLBACK HANDLER =================
-
-def handle_callback(callback):
-    data = callback.get("data", "")
-    user = callback.get("from", {})
-    user_id = user.get("id")
-
-    callback_message = callback.get("message", {})
-    chat_id = callback_message.get("chat", {}).get("id")
-
-    if data == "coming_soon":
-        tg("answerCallbackQuery", {
-            "callback_query_id": callback["id"],
-            "text": "Coming soon!"
-        })
-        return
-
-    parts = data.split(":")
-
-    if len(parts) != 3:
-        tg("answerCallbackQuery", {
-            "callback_query_id": callback["id"],
-            "text": "Invalid request."
-        })
-        return
-
-    action, movie_id, owner_id = parts
-
-    if not movie_id.isdigit() or not owner_id.isdigit():
-        return
-
-    movie_id = int(movie_id)
-    owner_id = int(owner_id)
-
-    if user_id != owner_id:
-        tg("answerCallbackQuery", {
-            "callback_query_id": callback["id"],
-            "text": "This button is not for you."
-        })
-        return
-
-    if action == "verify":
-        tg("answerCallbackQuery", {
-            "callback_query_id": callback["id"],
-            "text": "Demo verification completed!"
-        })
-
-        send_verified_message(chat_id, movie_id, user)
-        return
-
-    if action == "get":
-        tg("answerCallbackQuery", {
-            "callback_query_id": callback["id"],
-            "text": "Sending your file..."
-        })
-
-        movie = get_movie(movie_id)
-
-        if movie:
-            verified_message_id = callback_message.get("message_id")
-
-            deliver_file(
-                chat_id,
-                movie,
-                verified_message_id
-            )
-        else:
-            send_text(chat_id, "❌ File not found.")
-
-        return
-
-
-# ================= UPDATE HANDLER =================
-
-def handle_update(update):
-    channel_post = update.get("channel_post")
-
-    if channel_post:
-        text = channel_post.get("text", "").strip()
-
-        if text == "/setchannel":
-            set_channel(channel_post["chat"]["id"])
-
-            send_text(
-                channel_post["chat"]["id"],
-                "✅ LoopsTV Channel Connected Successfully!"
-            )
-
-        return
-
-    callback = update.get("callback_query")
-
-    if callback:
-        handle_callback(callback)
-        return
-
-    message = update.get("message")
-
-    if not message:
-        return
-
-    chat = message.get("chat", {})
-    chat_id = chat.get("id")
-    chat_type = chat.get("type")
-    user = message.get("from", {})
-    user_id = user.get("id")
-    text = message.get("text", "").strip()
-
-    # PRIVATE BOT CHAT
-
-    if chat_type == "private":
-
-        if user_id == ADMIN_ID and message.get("photo"):
-            if message.get("caption", "").strip() == "/setverifiedimage":
-                receive_upload(message)
-                return
-
-        if text.startswith("/start"):
-            parts = text.split(maxsplit=1)
-
-            if len(parts) == 2 and parts[1].isdigit():
-                movie_id = int(parts[1])
-                movie = get_movie(movie_id)
-
-                if movie:
-                    send_verification(chat_id, movie_id, user)
-                else:
-                    send_text(chat_id, "❌ File not found.")
-
-            else:
-                send_text(
-                    chat_id,
-                    "👋 Welcome to LoopsTV!\n\n"
-                    "Send a movie file here to upload it (Admin only).\n\n"
-                    "To set verified image, send the image with caption:\n"
-                    "/setverifiedimage"
-                )
-
-            return
-
-        if user_id == ADMIN_ID and (
-            message.get("document")
-            or message.get("video")
-            or message.get("audio")
-            or message.get("photo")
-        ):
-            receive_upload(message)
-
-        return
-
-    # GROUP SEARCH
-
-    if chat_type in ("group", "supergroup"):
-        if not text or text.startswith("/"):
-            return
-
-        start_time = time.time()
-        results = search_movies(text)
-        elapsed = time.time() - start_time
-        reply_id = message.get("message_id")
-
-        if results:
-            result_text = create_search_result(
-                text,
-                results,
-                user,
-                elapsed
-            )
-
-            send_text(
-                chat_id,
-                result_text,
-                footer_keyboard(),
-                reply_to_message_id=reply_id,
-                parse_mode="HTML"
-            )
-
-        else:
-            no_match_text = (
-                f"😔 ꜱᴏʀʀʏ, ɴᴏ ᴍᴀᴛᴄʜ ꜰᴏᴜɴᴅ ꜰᴏʀ: "
-                f"{html.escape(text)}\n\n"
-                "🔎 ᴘʟᴇᴀꜱᴇ ᴠᴇʀɪꜰʏ ᴛʜᴇ ꜱᴘᴇʟʟɪɴɢ "
-                "ᴏɴ ɢᴏᴏɢʟᴇ & ꜱᴇɴᴅ ᴀɢᴀɪɴ!\n\n"
-                "✨ ʜᴏᴡ ᴛᴏ ʀᴇǫᴜᴇꜱᴛ:\n"
-                "➡️ ᴍᴏᴠɪᴇ ➔ Jawan or Jawan 2023\n"
-                "➡️ ꜱᴇʀɪᴇꜱ ➔ Loki S01 or Lucifer S03E24\n\n"
-                "🚸 ᴀᴠᴏɪᴅ ꜱʏᴍʙᴏʟꜱ ➔ ' : ( ! , . / )"
-            )
-
-            send_text(
-                chat_id,
-                no_match_text,
-                reply_to_message_id=reply_id,
-                parse_mode="HTML"
-            )
-
-
-# ================= WEBHOOK =================
-
-@app.route("/", methods=["GET"])
-def home():
-    return "LoopsTV Bot is running!", 200
-
-
-@app.route(WEBHOOK_PATH, methods=["POST"])
-def webhook():
-    secret = request.headers.get(
-        "X-Telegram-Bot-Api-Secret-Token", ""
-    )
-
-    if secret != WEBHOOK_SECRET:
-        return jsonify({"ok": Fa
+        "ʏᴏᴜʀ 
