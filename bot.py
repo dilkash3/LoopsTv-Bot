@@ -72,6 +72,7 @@ def get_setting(key):
             "SELECT value FROM settings WHERE key = %s",
             (key,)
         ).fetchone()
+
         return row["value"] if row else None
 
 
@@ -83,6 +84,7 @@ def save_movie(title, file_id, file_type, file_size):
             VALUES (%s, %s, %s, %s)
             RETURNING id
         """, (title, file_id, file_type, file_size)).fetchone()
+
         return row["id"]
 
 
@@ -111,6 +113,7 @@ def tg(method, data=None):
             json=data or {},
             timeout=30
         )
+
         result = response.json()
 
         if not result.get("ok"):
@@ -151,12 +154,16 @@ def send_text(
 def format_size(size):
     if not size:
         return "Unknown size"
+
     if size >= 1024 ** 3:
         return f"{size / (1024 ** 3):.2f} GB"
+
     if size >= 1024 ** 2:
         return f"{size / (1024 ** 2):.2f} MB"
+
     if size >= 1024:
         return f"{size / 1024:.2f} KB"
+
     return f"{size} Bytes"
 
 
@@ -247,18 +254,42 @@ def footer_keyboard():
     return {
         "inline_keyboard": [
             [
-                {"text": "REMOVE ADS", "callback_data": "coming_soon"},
-                {"text": "SEND ALL", "callback_data": "coming_soon"}
+                {
+                    "text": "REMOVE ADS",
+                    "callback_data": "coming_soon"
+                },
+                {
+                    "text": "SEND ALL",
+                    "callback_data": "coming_soon"
+                }
             ],
             [
-                {"text": "QUALITY", "callback_data": "coming_soon"},
-                {"text": "LANGUAGE", "callback_data": "coming_soon"},
-                {"text": "SEASON", "callback_data": "coming_soon"}
+                {
+                    "text": "QUALITY",
+                    "callback_data": "coming_soon"
+                },
+                {
+                    "text": "LANGUAGE",
+                    "callback_data": "coming_soon"
+                },
+                {
+                    "text": "SEASON",
+                    "callback_data": "coming_soon"
+                }
             ],
             [
-                {"text": "≪ BACK", "callback_data": "coming_soon"},
-                {"text": "1", "callback_data": "coming_soon"},
-                {"text": "NEXT ≫", "callback_data": "coming_soon"}
+                {
+                    "text": "≪ BACK",
+                    "callback_data": "coming_soon"
+                },
+                {
+                    "text": "1",
+                    "callback_data": "coming_soon"
+                },
+                {
+                    "text": "NEXT ≫",
+                    "callback_data": "coming_soon"
+                }
             ]
         ]
     }
@@ -377,28 +408,47 @@ def send_verified_message(chat_id, movie_id, user):
     )
 
 
-# ================= FILE DELIVERY =================
+# ================= AUTO DELETE =================
 
-def delete_later(chat_id, message_id):
+def delete_later(chat_id, message_ids):
     time.sleep(300)
 
-    result = tg("deleteMessage", {
-        "chat_id": chat_id,
-        "message_id": message_id
-    })
+    file_message_id = message_ids[0]
+    file_deleted = False
 
-    if result.get("ok"):
+    for message_id in set(message_ids):
+        if not message_id:
+            continue
+
+        result = tg("deleteMessage", {
+            "chat_id": chat_id,
+            "message_id": message_id
+        })
+
+        if result.get("ok"):
+            print(f"Message {message_id} deleted successfully.")
+
+            if message_id == file_message_id:
+                file_deleted = True
+
+        else:
+            print(
+                f"Message {message_id} deletion failed:",
+                result
+            )
+
+    if file_deleted:
         send_text(
             chat_id,
             "ʏᴏᴜʀ ᴀʟʟ ᴠɪᴅᴇᴏꜱ/ꜰɪʟᴇꜱ "
             "ᴀʀᴇ ᴅᴇʟᴇᴛᴇᴅ ꜱᴜᴄᴄᴇꜱꜱꜰᴜʟʟʏ !\n"
             "ᴋɪɴᴅʟʏ ꜱᴇᴀʀᴄʜ ᴀɢᴀɪɴ"
         )
-    else:
-        print("File deletion failed:", result)
 
 
-def deliver_file(chat_id, movie):
+# ================= FILE DELIVERY =================
+
+def deliver_file(chat_id, movie, verified_message_id=None):
     file_type = movie["file_type"]
     file_id = movie["file_id"]
 
@@ -428,25 +478,36 @@ def deliver_file(chat_id, movie):
     })
 
     if result.get("ok"):
-        message_id = result["result"]["message_id"]
+        file_message_id = result["result"]["message_id"]
 
         warning_text = (
             "⚠️ ᴛʜɪꜱ ᴍᴏᴠɪᴇ ꜰɪʟᴇ/ᴠɪᴅᴇᴏ "
             "ᴡɪʟʟ ʙᴇ ᴅᴇʟᴇᴛᴇᴅ ɪɴ 5 ᴍɪɴᴜᴛᴇ\n\n"
-            "ᴘʟᴇᴀꜱᴇ ꜰᴏʀᴡᴀʀᴅ ᴛʜɪꜱ ꜰɪʟᴇ "
+            "ᴘʟᴇᴀꜱᴇ ᴘᴏʀᴡᴀʀᴅ ᴛʜɪꜱ ꜰɪʟᴇ "
             "ᴛᴏ ꜱᴏᴍᴇᴡʜᴇʀᴇ ᴇʟꜱᴇ & "
             "ꜱᴛᴀʀᴛ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ ᴛʜᴇʀᴇ"
         )
 
-        send_text(
+        warning_result = send_text(
             chat_id,
             warning_text,
-            reply_to_message_id=message_id
+            reply_to_message_id=file_message_id
         )
+
+        warning_message_id = None
+
+        if warning_result.get("ok"):
+            warning_message_id = warning_result["result"]["message_id"]
+
+        messages_to_delete = [
+            file_message_id,
+            warning_message_id,
+            verified_message_id
+        ]
 
         threading.Thread(
             target=delete_later,
-            args=(chat_id, message_id),
+            args=(chat_id, messages_to_delete),
             daemon=True
         ).start()
 
@@ -472,6 +533,7 @@ def receive_upload(message):
         and message.get("caption", "").strip() == "/setverifiedimage"
     ):
         image_file_id = message["photo"][-1]["file_id"]
+
         save_setting("verified_image", image_file_id)
 
         send_text(
@@ -555,7 +617,9 @@ def handle_callback(callback):
     data = callback.get("data", "")
     user = callback.get("from", {})
     user_id = user.get("id")
-    chat_id = callback.get("message", {}).get("chat", {}).get("id")
+
+    callback_message = callback.get("message", {})
+    chat_id = callback_message.get("chat", {}).get("id")
 
     if data == "coming_soon":
         tg("answerCallbackQuery", {
@@ -606,7 +670,13 @@ def handle_callback(callback):
         movie = get_movie(movie_id)
 
         if movie:
-            deliver_file(chat_id, movie)
+            verified_message_id = callback_message.get("message_id")
+
+            deliver_file(
+                chat_id,
+                movie,
+                verified_message_id
+            )
         else:
             send_text(chat_id, "❌ File not found.")
 
@@ -623,10 +693,12 @@ def handle_update(update):
 
         if text == "/setchannel":
             set_channel(channel_post["chat"]["id"])
+
             send_text(
                 channel_post["chat"]["id"],
                 "✅ LoopsTV Channel Connected Successfully!"
             )
+
         return
 
     callback = update.get("callback_query")
@@ -750,31 +822,4 @@ def webhook():
     )
 
     if secret != WEBHOOK_SECRET:
-        return jsonify({"ok": False}), 403
-
-    update = request.get_json(silent=True) or {}
-
-    try:
-        handle_update(update)
-    except Exception as e:
-        print("Update error:", e)
-
-    return jsonify({"ok": True})
-
-
-# ================= STARTUP =================
-
-init_db()
-
-webhook_result = tg("setWebhook", {
-    "url": BASE_URL + WEBHOOK_PATH,
-    "secret_token": WEBHOOK_SECRET,
-    "drop_pending_updates": True,
-    "allowed_updates": [
-        "message",
-        "channel_post",
-        "callback_query"
-    ]
-})
-
-print("Webhook setup:", webhook_result)
+        return jsonify({"ok": Fa
