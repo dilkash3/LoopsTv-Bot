@@ -168,6 +168,7 @@ def clean_name(name):
 
 def search_movies(query):
     q = clean_name(query)
+
     if len(q) < 2:
         return []
 
@@ -177,8 +178,10 @@ def search_movies(query):
         ).fetchall()
 
     results = []
+
     for movie in rows:
         title = clean_name(movie["title"])
+
         if q == title or q in title or title in q:
             results.append(movie)
 
@@ -207,6 +210,7 @@ def create_search_result(query, results, user, elapsed):
     username = user.get("username")
 
     requested_by = f"{first_name} {last_name}".strip()
+
     if username:
         requested_by = username
 
@@ -260,41 +264,65 @@ def footer_keyboard():
     }
 
 
+# ================= USER NAME =================
+
+def get_user_name(user):
+    name = user.get("first_name") or "User"
+
+    if user.get("last_name"):
+        name += " " + user["last_name"]
+
+    return html.escape(name)
+
+
+def user_mention(user):
+    name = get_user_name(user)
+    user_id = user.get("id")
+
+    return f'<a href="tg://user?id={user_id}">{name}</a>'
+
+
 # ================= VERIFICATION =================
 
 def verification_keyboard(movie_id, user_id):
     return {
         "inline_keyboard": [
             [{
-                "text": "💐 Click here to verify 💐",
+                "text": "♻️ CLICK HERE TO VERIFY ♻️",
                 "callback_data": f"verify:{movie_id}:{user_id}"
             }],
             [{
-                "text": "⁉️ How to verify ⁉️",
+                "text": "⁉️ HOW TO VERIFY ⁉️",
                 "url": HOW_TO_VERIFY_LINK
             }]
         ]
     }
 
 
-def get_user_name(user):
-    name = user.get("first_name", "User")
-    if user.get("last_name"):
-        name += " " + user["last_name"]
-    return html.escape(name)
-
-
 def send_verification(chat_id, movie_id, user):
-    name = get_user_name(user)
+    mention = user_mention(user)
 
     message = (
-        f"👋 Hello {name},\n\n"
-        "Your daily verification is pending. "
-        "Click Verify below to unlock unlimited access "
-        "until your next verification cycle.\n\n"
-        "<b>Progress: 1/3 ✓</b>\n\n"
-        "🚀 Want instant access to direct files without "
-        "verifying? Upgrade to our Premium Service today."
+        f"👋 <b><i>ʜᴇʟʟᴏ {mention},</i></b>\n\n"
+
+        "<b><i>"
+        "ʏᴏᴜʀ ᴅᴀɪʟʏ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ɪꜱ ᴘᴇɴᴅɪɴɢ. "
+        "ᴄʟɪᴄᴋ ᴠᴇʀɪꜰʏ ʙᴇʟᴏᴡ ᴛᴏ ᴜɴʟᴏᴄᴋ "
+        "ᴜɴʟɪᴍɪᴛᴇᴅ ᴀᴄᴄᴇꜱꜱ ᴜɴᴛɪʟ ʏᴏᴜʀ "
+        "ɴᴇxᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ᴄʏᴄʟᴇ."
+        "</i></b>\n\n"
+
+        '<a href="https://t.me/LoopsTv_Bot">'
+        "<b><i>#ᴘʀᴏɢʀᴇꜱꜱ</i></b>"
+        "</a>"
+        " <b><i>1/3 ✓</i></b>\n\n"
+
+        "<b><i>"
+        "🚀 ᴡᴀɴᴛ ɪɴꜱᴛᴀɴᴛ ᴀᴄᴄᴇꜱꜱ ᴛᴏ "
+        "ᴅɪʀᴇᴄᴛ ꜰɪʟᴇꜱ ᴡɪᴛʜᴏᴜᴛ ᴠᴇʀɪꜰʏɪɴɢ? "
+        "ᴜᴘɢʀᴀᴅᴇ ᴛᴏ ᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ "
+        "ꜱᴇʀᴠɪᴄᴇ ᴛᴏᴅᴀʏ."
+        "</i></b>"
     )
 
     return send_text(
@@ -305,14 +333,24 @@ def send_verification(chat_id, movie_id, user):
     )
 
 
-def send_verified_message(chat_id, movie_id, user_id):
+def send_verified_message(chat_id, movie_id, user):
     verified_image = get_setting("verified_image")
 
+    user_id = user["id"]
+    mention = user_mention(user)
+
     message = (
-        f"👋 HEY {html.escape(str(user_id))},\n\n"
-        "<b>YOU HAVE COMPLETED THE 1ST VERIFICATION ✓</b>\n\n"
-        "<b>NOW YOU HAVE UNLIMITED ACCESS FOR NEXT "
-        "VERIFICATION.</b>"
+        f"👋 <b><i>ʜᴇʏ {mention},</i></b>\n\n"
+
+        "<b><i>"
+        "ʏᴏᴜ ʜᴀᴠᴇ ᴄᴏᴍᴘʟᴇᴛᴇᴅ "
+        "ᴛʜᴇ 1ꜱᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ✓"
+        "</i></b>\n\n"
+
+        "<b><i>"
+        "ɴᴏᴡ ʏᴏᴜ ʜᴀᴠᴇ ᴜɴʟɪᴍɪᴛᴇᴅ "
+        "ᴀᴄᴄᴇꜱꜱ ꜰᴏʀ ɴᴇxᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ."
+        "</i></b>"
     )
 
     keyboard = {
@@ -429,8 +467,10 @@ def receive_upload(message):
     if user.get("id") != ADMIN_ID or chat.get("type") != "private":
         return
 
-    # Save the verified image separately.
-    if message.get("photo") and message.get("caption", "").strip() == "/setverifiedimage":
+    if (
+        message.get("photo")
+        and message.get("caption", "").strip() == "/setverifiedimage"
+    ):
         image_file_id = message["photo"][-1]["file_id"]
         save_setting("verified_image", image_file_id)
 
@@ -554,7 +594,7 @@ def handle_callback(callback):
             "text": "Demo verification completed!"
         })
 
-        send_verified_message(chat_id, movie_id, user_id)
+        send_verified_message(chat_id, movie_id, user)
         return
 
     if action == "get":
@@ -590,11 +630,13 @@ def handle_update(update):
         return
 
     callback = update.get("callback_query")
+
     if callback:
         handle_callback(callback)
         return
 
     message = update.get("message")
+
     if not message:
         return
 
@@ -609,7 +651,6 @@ def handle_update(update):
 
     if chat_type == "private":
 
-        # Set verified image with a photo captioned /setverifiedimage.
         if user_id == ADMIN_ID and message.get("photo"):
             if message.get("caption", "").strip() == "/setverifiedimage":
                 receive_upload(message)
@@ -626,6 +667,7 @@ def handle_update(update):
                     send_verification(chat_id, movie_id, user)
                 else:
                     send_text(chat_id, "❌ File not found.")
+
             else:
                 send_text(
                     chat_id,
@@ -634,6 +676,7 @@ def handle_update(update):
                     "To set verified image, send the image with caption:\n"
                     "/setverifiedimage"
                 )
+
             return
 
         if user_id == ADMIN_ID and (
