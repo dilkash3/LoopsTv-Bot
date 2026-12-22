@@ -1,4 +1,3 @@
-
 import os
 import re
 import time
@@ -89,7 +88,6 @@ def init_db():
             )
         """)
 
-        # Existing search_sessions table migration
         conn.execute("""
             ALTER TABLE search_sessions
             ADD COLUMN IF NOT EXISTS requester TEXT DEFAULT ''
@@ -246,7 +244,7 @@ def tg(method, data=None):
         return result
 
     except Exception as e:
-        print("Telegram API error:", e)
+        print("Telegram API error:", repr(e))
         return {}
 
 
@@ -338,6 +336,7 @@ def user_mention(user):
 def requested_by_name(user):
     if user.get("username"):
         return "@" + user["username"]
+
     return (
         (user.get("first_name") or "User")
         + (" " + user["last_name"] if user.get("last_name") else "")
@@ -365,7 +364,7 @@ def detect_language(title):
     name = clean_name(title)
     words = set(name.split())
 
-    if "dual" in words or "dualaudio" in words:
+    if "dual" in words or "dualaudio" in name:
         return "dual"
 
     language_words = {
@@ -574,6 +573,7 @@ def footer_keyboard(token, page=1, total_pages=1):
 
 def render_search_session(token, callback_message=None):
     session = get_search_session(token)
+
     if not session:
         return None
 
@@ -585,7 +585,11 @@ def render_search_session(token, callback_message=None):
     )
 
     total_results = len(all_results)
-    total_pages = max(1, (total_results + PAGE_SIZE - 1) // PAGE_SIZE)
+    total_pages = max(
+        1,
+        (total_results + PAGE_SIZE - 1) // PAGE_SIZE
+    )
+
     page = min(max(1, int(session["page"])), total_pages)
 
     results = all_results[
@@ -594,10 +598,18 @@ def render_search_session(token, callback_message=None):
 
     update_search_session(token, page=page)
 
-    user = {
-        "id": session["user_id"],
-        "first_name": session["requester"] or "User"
-    }
+    requester = session["requester"] or "User"
+
+    if requester.startswith("@"):
+        user = {
+            "first_name": requester,
+            "username": None
+        }
+    else:
+        user = {
+            "first_name": requester,
+            "username": None
+        }
 
     result_text = create_search_result(
         session["query"],
@@ -638,6 +650,7 @@ def language_keyboard(token):
         "text": "CLEAR LANGUAGE",
         "callback_data": f"lang:{token}:clear"
     }])
+
     buttons.append([{
         "text": "≪ BACK TO RESULTS",
         "callback_data": f"back:{token}"
@@ -659,6 +672,7 @@ def quality_keyboard(token):
         "text": "CLEAR QUALITY",
         "callback_data": f"quality:{token}:clear"
     }])
+
     buttons.append([{
         "text": "≪ BACK TO RESULTS",
         "callback_data": f"back:{token}"
@@ -672,6 +686,7 @@ def season_keyboard(token):
 
     for number in range(1, 13):
         season = f"S{number:02d}"
+
         buttons.append([{
             "text": f"Season {number:02d}",
             "callback_data": f"season:{token}:{season}"
@@ -681,6 +696,7 @@ def season_keyboard(token):
         "text": "CLEAR SEASON",
         "callback_data": f"season:{token}:clear"
     }])
+
     buttons.append([{
         "text": "≪ BACK TO RESULTS",
         "callback_data": f"back:{token}"
@@ -788,49 +804,12 @@ def send_verification_all(chat_id, token, user):
 # VERIFIED MESSAGE
 # ==================================================
 
-def send_verified_message(chat_id, movie_id=None, token=None):
+def send_verified_message(chat_id, movie_id=None, token=None, user_id=None):
     message = (
         "<b>ʏᴏᴜ ʜᴀᴠᴇ ᴄᴏᴍᴘʟᴇᴛᴇᴅ ᴛʜᴇ "
         "1ꜱᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ✓</b>\n\n"
         "<b>ɴᴏᴡ ʏᴏᴜ ʜᴀᴠᴇ ᴜɴʟɪᴍɪᴛᴇᴅ ᴀᴄᴄᴇꜱꜱ "
-        "ᴜɴᴛɪʟ ɴᴇxᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ.</b>"
-    )
-
-    if token:
-        keyboard = {
-            "inline_keyboard": [[{
-                "text": "✅ CLICK HERE TO GET FILES ✅",
-     
-                "callback_data": f"getall:{token}"
-            }]]
-        }
-    else:
-        keyboard = {
-            "inline_keyboard": [[{
-                "text": "✅ CLICK HERE TO GET FILE ✅",
-                "callback_data": f"get:{movie_id}"
-            }]]
-        }
-
-    image_id = get_setting("verified_image")
-
-    if image_id:
-        return tg("sendPhoto", {
-            "chat_id": chat_id,
-            "photo": image_id,
-            "caption": message,
-            "parse_mode": "HTML",
-            "reply_markup": keyboard
-        })
-
-    return send_text(
-        chat_id,
-        message,
-        keyboard,
-        parse_mode="HTML"
-    )
-
-
+       
 # ==================================================
 # DELETE FILES LATER
 # ==================================================
@@ -908,7 +887,8 @@ def deliver_file(chat_id, movie, verified_message_id=None):
         send_text(chat_id, "❌ File send nahi ho payi. Please try again.")
         return
 
-    warning = (
+    warning_result = send_text(
+        chat_id,
         "⚠️ ᴛʜɪꜱ ᴍᴏᴠɪᴇ ꜰɪʟᴇ/ᴠɪᴅᴇᴏ "
         "ᴡɪʟʟ ʙᴇ ᴅᴇʟᴇᴛᴇᴅ ɪɴ 5 ᴍɪɴᴜᴛᴇ\n\n"
         "ᴘʟᴇᴀꜱᴇ ᴘᴏʀᴡᴀʀᴅ ᴛʜɪꜱ ꜰɪʟᴇ ᴛᴏ "
@@ -916,10 +896,9 @@ def deliver_file(chat_id, movie, verified_message_id=None):
         "ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ ᴛʜᴇʀᴇ"
     )
 
-    warning_result = send_text(chat_id, warning)
     ids = [file_message_id]
-
     warning_id = warning_result.get("result", {}).get("message_id")
+
     if warning_id:
         ids.append(warning_id)
 
@@ -938,8 +917,10 @@ def deliver_all_files(chat_id, movies, verified_message_id=None):
 
     for movie in movies:
         message_id = send_one_file(chat_id, movie)
+
         if message_id:
             message_ids.append(message_id)
+
         time.sleep(0.3)
 
     if not message_ids:
@@ -954,6 +935,7 @@ def deliver_all_files(chat_id, movies, verified_message_id=None):
     )
 
     warning_id = warning_result.get("result", {}).get("message_id")
+
     if warning_id:
         message_ids.append(warning_id)
 
@@ -987,11 +969,15 @@ def receive_upload(message):
 
     if "/setverifiedimage" in caption:
         photos = message.get("photo", [])
+
         if photos:
             save_setting("verified_image", photos[-1]["file_id"])
             send_text(chat_id, "✅ Verification image saved.")
         else:
-            send_text(chat_id, "Please send a photo with /setverifiedimage caption.")
+            send_text(
+                chat_id,
+                "Please send a photo with /setverifiedimage caption."
+            )
         return
 
     file_id = None
@@ -1073,6 +1059,7 @@ def get_session_page_movies(session):
 
     page = max(1, int(session["page"]))
     start = (page - 1) * PAGE_SIZE
+
     return all_results[start:start + PAGE_SIZE]
 
 
@@ -1088,82 +1075,141 @@ def handle_callback(callback):
     message = callback.get("message", {})
     chat_id = message.get("chat", {}).get("id")
 
-    # Single file verification
+    # SINGLE FILE VERIFICATION
     if data.startswith("verify:"):
-        answer_callback(callback_id)
         parts = data.split(":")
+
         if len(parts) != 3:
+            answer_callback(callback_id, "Invalid request.")
             return
 
         movie_id = parts[1]
-        owner_id = int(parts[2])
+
+        try:
+            owner_id = int(parts[2])
+        except ValueError:
+            answer_callback(callback_id, "Invalid user.")
+            return
 
         if user_id != owner_id:
             answer_callback(callback_id, "This button is not for you.")
             return
 
+        answer_callback(callback_id)
         save_user_verification(user_id)
-        send_verified_message(chat_id, movie_id=movie_id)
+
+        send_verified_message(
+            chat_id,
+            movie_id=movie_id,
+            user_id=user_id
+        )
         return
 
-    # Single file get
+    # SINGLE FILE GET
     if data.startswith("get:"):
+        parts = data.split(":")
+
+        if len(parts) not in (2, 3):
+            answer_callback(callback_id, "Invalid request.")
+            return
+
+        movie_id = parts[1]
+
+        # New verified-message buttons are user-specific.
+        if len(parts) == 3:
+            try:
+                owner_id = int(parts[2])
+            except ValueError:
+                answer_callback(callback_id, "Invalid user.")
+                return
+
+            if owner_id != user_id:
+                answer_callback(callback_id, "This button is not for you.")
+                return
+
         answer_callback(callback_id)
-        movie_id = data.split(":", 1)[1]
 
         if not is_user_verified(user_id):
             send_verification(chat_id, movie_id, user)
             return
 
-        movie = get_movie(int(movie_id))
+        try:
+            movie = get_movie(int(movie_id))
+        except ValueError:
+            movie = None
+
         if movie:
             deliver_file(chat_id, movie, message.get("message_id"))
         else:
             send_text(chat_id, "❌ File not found.")
+
         return
 
-    # SEND ALL verification
+    # SEND ALL VERIFICATION
     if data.startswith("verifyall:"):
-        answer_callback(callback_id)
         parts = data.split(":")
+
         if len(parts) != 3:
+            answer_callback(callback_id, "Invalid request.")
             return
 
         token = parts[1]
-        owner_id = int(parts[2])
 
+        try:
+            owner_id = int(parts[2])
+        except ValueError:
+            answer_callback(callback_id, "Invalid user.")
+            return
+
+        # Verification button belongs to the user who opened SEND ALL.
         if user_id != owner_id:
-            send_text(chat_id, "This button is not for you.")
+            answer_callback(callback_id, "This button is not for you.")
             return
 
         session = get_search_session(token)
-        if not session or session["user_id"] != user_id:
-            send_text(chat_id, "❌ Search session expired.")
+
+        # Do not compare with session creator.
+        if not session:
+            answer_callback(callback_id, "Search session expired.")
             return
 
+        answer_callback(callback_id)
         save_user_verification(user_id)
-        send_verified_message(chat_id, token=token)
+
+        send_verified_message(
+            chat_id,
+            token=token,
+            user_id=user_id
+        )
         return
 
-    # SEND ALL files after verification
+    # SEND ALL FILES
     if data.startswith("getall:"):
-        answer_callback(callback_id)
         token = data.split(":", 1)[1]
         session = get_search_session(token)
 
-        if not session or session["user_id"] != user_id:
-            send_text(chat_id, "❌ This request is not available.")
+        # Any user can use this search session.
+        if not session:
+            answer_callback(callback_id, "Search session expired.")
             return
 
+        answer_callback(callback_id)
+
+        # But each user must have their own verification.
         if not is_user_verified(user_id):
             send_verification_all(chat_id, token, user)
             return
 
         movies = get_session_page_movies(session)
-        deliver_all_files(chat_id, movies, message.get("message_id"))
+
+        deliver_all_files(
+            chat_id,
+            movies,
+            message.get("message_id")
+        )
         return
 
-    # Search session callbacks
+    # SEARCH SESSION BUTTONS
     if ":" in data:
         action, token, *values = data.split(":")
         session = get_search_session(token)
@@ -1172,14 +1218,18 @@ def handle_callback(callback):
             answer_callback(callback_id, "Search session expired.")
             return
 
-        if session["user_id"] != user_id:
-            answer_callback(callback_id, "This button is not for you.")
-            return
-
+        # IMPORTANT:
+        # No creator-ID restriction here.
+        # Anyone in the group can use these buttons.
         answer_callback(callback_id)
 
         if action == "page":
-            update_search_session(token, page=int(values[0]))
+            try:
+                page = int(values[0])
+            except (ValueError, IndexError):
+                return
+
+            update_search_session(token, page=max(1, page))
             render_search_session(token, message)
             return
 
@@ -1212,32 +1262,38 @@ def handle_callback(callback):
             return
 
         if action == "lang":
-            value = values[0]
+            value = values[0] if values else ""
+
             update_search_session(
                 token,
                 language="" if value == "clear" else value,
                 page=1
             )
+
             render_search_session(token, message)
             return
 
         if action == "quality":
-            value = values[0]
+            value = values[0] if values else ""
+
             update_search_session(
                 token,
                 quality="" if value == "clear" else value,
                 page=1
             )
+
             render_search_session(token, message)
             return
 
         if action == "season":
-            value = values[0]
+            value = values[0] if values else ""
+
             update_search_session(
                 token,
                 season="" if value == "clear" else value,
                 page=1
             )
+
             render_search_session(token, message)
             return
 
@@ -1254,6 +1310,7 @@ def handle_update(update):
         if text.strip() == "/setchannel":
             set_channel(message["chat"]["id"])
             print("Channel saved:", message["chat"]["id"])
+
         return
 
     if update.get("callback_query"):
@@ -1261,6 +1318,7 @@ def handle_update(update):
         return
 
     message = update.get("message")
+
     if not message:
         return
 
@@ -1270,30 +1328,40 @@ def handle_update(update):
     user = message.get("from", {})
     text = (message.get("text") or "").strip()
 
+    # PRIVATE CHAT
     if chat_type == "private":
+
         if text.startswith("/start"):
             parts = text.split(maxsplit=1)
             payload = parts[1] if len(parts) > 1 else ""
 
             if payload == "removeads":
-                send_text(chat_id, "This Plan is not working right Now 🙎")
+                send_text(
+                    chat_id,
+                    "This Plan is not working right Now 🙎"
+                )
                 return
 
+            # SEND ALL DEEP LINK
             if payload.startswith("all_"):
                 token = payload[4:]
                 session = get_search_session(token)
 
-                if not session or session["user_id"] != user.get("id"):
-                    send_text(chat_id, "❌ Search session expired or not yours.")
+                # Any user can open this session.
+                if not session:
+                    send_text(chat_id, "❌ Search session expired.")
                     return
 
+                # Verification belongs to this user only.
                 if is_user_verified(user["id"]):
                     movies = get_session_page_movies(session)
                     deliver_all_files(chat_id, movies)
                 else:
                     send_verification_all(chat_id, token, user)
+
                 return
 
+            # SINGLE FILE DEEP LINK
             if payload.isdigit():
                 movie_id = int(payload)
                 movie = get_movie(movie_id)
@@ -1306,6 +1374,7 @@ def handle_update(update):
                     deliver_file(chat_id, movie)
                 else:
                     send_verification(chat_id, movie_id, user)
+
                 return
 
             send_text(
@@ -1331,13 +1400,15 @@ def handle_update(update):
             return
 
         if user.get("id") == ADMIN_ID and any(
-            key in message for key in ("document", "video", "audio", "photo")
+            key in message
+            for key in ("document", "video", "audio", "photo")
         ):
             receive_upload(message)
             return
 
         return
 
+    # GROUP SEARCH
     if chat_type in ("group", "supergroup") and text:
         if text.startswith("/"):
             return
@@ -1403,7 +1474,10 @@ def webhook():
     )
 
     if secret != WEBHOOK_SECRET:
-        return jsonify({"ok": False, "error": "Unauthorized"}), 403
+        return jsonify({
+            "ok": False,
+            "error": "Unauthorized"
+        }), 403
 
     update = request.get_json(silent=True) or {}
 
@@ -1433,3 +1507,4 @@ webhook_result = tg("setWebhook", {
 })
 
 print("Webhook setup:", webhook_result)
+
