@@ -807,11 +807,48 @@ def send_verification_all(chat_id, token, user):
 def send_verified_message(chat_id, movie_id=None, token=None, user_id=None):
     message = (
         "<b>ʏᴏᴜ ʜᴀᴠᴇ ᴄᴏᴍᴘʟᴇᴛᴇᴅ ᴛʜᴇ "
-        "1ꜱᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ✓</b>\n\n"
+        "1ꜱᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ✓</b>\\n\\n"
         "<b>ɴᴏᴡ ʏᴏᴜ ʜᴀᴠᴇ ᴜɴʟɪᴍɪᴛᴇᴅ ᴀᴄᴄᴇꜱꜱ "
-       
+        "ᴜɴᴛɪʟ ɴᴇxᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ.</b>"
+    )
+
+    if movie_id is not None:
+        callback_data = f"get:{movie_id}:{user_id}" if user_id else f"get:{movie_id}"
+        button_text = "✅ CLICK HERE TO GET FILE ✅"
+    elif token:
+        callback_data = f"getall:{token}"
+        button_text = "✅ CLICK HERE TO GET FILES ✅"
+    else:
+        return send_text(chat_id, "❌ Invalid request.")
+
+    keyboard = {
+        "inline_keyboard": [[{
+            "text": button_text,
+            "callback_data": callback_data
+        }]]
+    }
+
+    image_id = get_setting("verified_image")
+
+    if image_id:
+        return tg("sendPhoto", {
+            "chat_id": chat_id,
+            "photo": image_id,
+            "caption": message,
+            "parse_mode": "HTML",
+            "reply_markup": keyboard
+        })
+
+    return send_text(
+        chat_id,
+        message,
+        keyboard,
+        parse_mode="HTML"
+    )
+
+
 # ==================================================
-# DELETE FILES LATER
+
 # ==================================================
 
 def delete_later(chat_id, message_ids):
