@@ -349,83 +349,18 @@ def clean_name(name):
 
 
 def clean_movie_title(raw_title):
-    """
-    Return only the media name from an uploaded caption/filename.
-    Removes backup links, channel promotions, bot tags, duplicate lines,
-    release metadata and other caption text.
-    """
+    """Keep the complete movie/show title; remove only the LoopsTv bot tag."""
     if not raw_title:
         return ""
 
-    text = str(raw_title).replace("\r", "\n")
-    lines = []
+    title = str(raw_title).strip()
 
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
+    # Remove only the bot username/tag. Do not strip quality, year, language,
+    # episode/season details, release information, or any other title text.
+    title = re.sub(r"(?i)@?LoopsTv[_ ]?Bot\.?(?=$|[\s._-])", "", title)
+    title = re.sub(r"\s+", " ", title).strip(" \t-–—|:")
 
-        # Remove uploader/bot tags before checking whether this is a title line.
-        line = re.sub(r"@[A-Za-z0-9_]+", " ", line)
-        low = line.lower()
-
-        # Ignore promotional/footer lines and URLs completely.
-        if re.search(r"https?://|t\\.me/|www\\.", low):
-            continue
-        if any(term in low for term in (
-            "join backup", "backup channel", "powered by",
-            "aapkafreetv", "join:", "loops tv", "subscribe",
-            "share", "follow us"
-        )):
-            continue
-
-        # Remove common decorative prefixes.
-        line = re.sub(r"^(?:🎬|📁|🎥|movie\s*:|title\s*:)\s*", "", line, flags=re.I)
-        line = line.strip(" \t-–—|:•")
-
-        if line:
-            lines.append(line)
-
-    if not lines:
-        return ""
-
-    # The first remaining meaningful line is treated as the media filename/title.
-    title = lines[0]
-
-    # Remove Telegram/user tags and file extensions.
-    title = re.sub(r"@[A-Za-z0-9_]+", " ", title)
-    title = re.sub(
-        r"\.(?:mkv|mp4|avi|mov|webm|m4v|mp3|m4a|zip|rar|pdf)$",
-        "",
-        title,
-        flags=re.I
-    )
-
-    # Strip release/technical metadata wherever it begins.
-    metadata = re.search(
-        r"(?i)(?:[\s._-]+)(?:"
-        r"2160p|1080p|720p|480p|4k|8k|"
-        r"web[\s._-]*dl|web[\s._-]*rip|"
-        r"bluray|blu[\s._-]*ray|brrip|bdrip|hdrip|hdtc|hdcam|dvdrip|"
-        r"x264|x265|h\.?264|h\.?265|hevc|"
-        r"aac\d*|ddp?\d*|dts|ac3|"
-        r"proper|repack|extended|uncut|"
-        r"clean|uncensored|"
-        r"hindi|english|tamil|telugu|malayalam|bengali|dual[\s._-]*audio"
-        r")(?:[\s._-]|$)",
-        title
-    )
-    if metadata:
-        title = title[:metadata.start()]
-
-    # Normalize filename separators but preserve season/episode notation.
-    title = re.sub(r"[_\.]+", " ", title)
-    title = re.sub(r"\s*-\s*", " ", title)
-    title = re.sub(r"\s+", " ", title)
-    title = title.strip(" -–—_.|:()[]{}")
-
-    # Remove duplicate trailing year/empty punctuation artifacts.
-    return title.strip()
+    return title
 
 
 def count_titles_to_clean():
@@ -560,10 +495,9 @@ def detect_quality(title):
 # ==================================================
 
 def detect_season(title):
-    """Return season number from titles such as S20E57 or Season 20."""
     match = re.search(
-        r"\b(?:season[\s._-]*|s)([1-9][0-9]|0?[1-9])(?=\b|e)",
-        str(title),
+        r"(?:season[\s._-]*|s)(0?[1-9]|1[0-2])",
+        title,
         re.IGNORECASE
     )
 
@@ -573,40 +507,12 @@ def detect_season(title):
     return f"S{int(match.group(1)):02d}"
 
 
-def extract_requested_seasons(query):
-    """Read explicit season requests such as S13, S14 or S13,14."""
-    match = re.search(
-        r"\b(?:season[\s._-]*|s)([1-9][0-9]|0?[1-9])"
-        r"((?:\s*,\s*(?:[1-9][0-9]|0?[1-9]))*)",
-        str(query),
-        re.IGNORECASE
-    )
-
-    if not match:
-        return set(), str(query).strip()
-
-    numbers = [match.group(1)]
-    if match.group(2):
-        numbers.extend(re.findall(r"\d+", match.group(2)))
-
-    requested = {f"S{int(number):02d}" for number in numbers}
-    cleaned_query = (str(query)[:match.start()] + " " + str(query)[match.end():]).strip()
-    cleaned_query = re.sub(r"\s+", " ", cleaned_query)
-    return requested, cleaned_query
-
-
 # ==================================================
-# MOVIE / SHOW SEARCH
+# MOVIE SEARCH
 # ==================================================
 
 def search_movies(query, language="", quality="", season=""):
-    # Explicit season(s) in the search text take priority.
-    requested_seasons, base_query = extract_requested_seasons(query)
-    episode_match = re.search(r"E(\d{1,3})\b", str(query), re.IGNORECASE)
-    requested_episode = int(episode_match.group(1)) if episode_match else None
-    if episode_match:
-        base_query = re.sub(r"E\d{1,3}\b", " ", base_query, flags=re.IGNORECASE)
-    q = clean_name(base_query)
+    q = clean_name(query)
 
     if len(q) < 2:
         return []
@@ -633,44 +539,11 @@ def search_movies(query, language="", quality="", season=""):
         if quality and detect_quality(movie["title"]) != quality:
             continue
 
-        if requested_episode is not None:
-            episode_patterns = (
-                rf"E0*{requested_episode}\b",
-                rf"\bepisode[\s._-]*0*{requested_episode}\b"
-            )
-            if not any(re.search(pattern, movie["title"], re.IGNORECASE)
-                       for pattern in episode_patterns):
-                continue
+        if season and detect_season(movie["title"]) != season:
+            continue
 
         results.append(movie)
 
-    # A season selected from the bot's SEASON menu is an exact filter.
-    if season:
-        return [m for m in results if detect_season(m["title"]) == season]
-
-    # Example: "Bigg Boss S13,14" returns only Season 13 and Season 14.
-    if requested_seasons:
-        return [
-            m for m in results
-            if detect_season(m["title"]) in requested_seasons
-        ]
-
-    # No season typed: if this is a show with season-tagged files,
-    # automatically show only its newest season in the database.
-    available_seasons = [
-        detect_season(m["title"])
-        for m in results
-        if detect_season(m["title"])
-    ]
-
-    if available_seasons:
-        latest_season = max(available_seasons, key=lambda value: int(value[1:]))
-        results = [
-            m for m in results
-            if detect_season(m["title"]) == latest_season
-        ]
-
-    # Movies (and titles without season markers) remain unfiltered.
     return results
 
 
