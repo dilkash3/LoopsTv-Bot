@@ -6,6 +6,7 @@ import html
 import threading
 import requests
 import psycopg
+from urllib.parse import quote_plus
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -470,6 +471,33 @@ def search_movies(query, language="", quality="", season=""):
 
 
 # ==================================================
+# NO FILES FOUND MESSAGE
+# ==================================================
+
+def no_files_message(query):
+    safe_query = html.escape(query)
+    return (
+        f"sᴏʀʀʏ ɴᴏ ꜰɪʟᴇs ᴡᴇʀᴇ ꜰᴏᴜɴᴅ ꜰᴏʀ ʏᴏᴜʀ ʀᴇǫᴜᴇꜱᴛ {safe_query} 😕\n\n"
+        "ᴄʜᴇᴄᴋ ʏᴏᴜʀ sᴘᴇʟʟɪɴɢ ɪɴ ɢᴏᴏɢʟᴇ ᴀɴᴅ ᴛʀʏ ᴀɢᴀɪɴ 😃\n\n"
+        "📝 ᴍᴏᴠɪᴇ ʀᴇǫᴜᴇsᴛ ꜰᴏʀᴍᴀᴛ 👇\n\n"
+        "⚜️ ᴇxᴀᴍᴘʟᴇ : Jawan or Jawan 2023\n\n"
+        "📝 ꜱᴇʀɪᴇs ʀᴇǫᴜᴇsᴛ ꜰᴏʀᴍᴀᴛ 👇\n\n"
+        "⚜️ ᴇxᴀᴍᴘʟᴇ : Loki S01 or Loki S01E04 or Lucifer S03E24\n\n"
+        "🚯 ᴅᴏɴᴛ ᴜꜱᴇ ➠ ':(!,./)"
+    )
+
+
+def no_files_keyboard(query):
+    google_url = "https://www.google.com/search?q=" + quote_plus(query)
+    return {
+        "inline_keyboard": [[{
+            "text": "🔎 CHECK SPELLING ON GOOGLE 🔎",
+            "url": google_url
+        }]]
+    }
+
+
+# ==================================================
 # SEARCH RESULT DESIGN
 # ==================================================
 
@@ -585,6 +613,19 @@ def render_search_session(token, callback_message=None):
     )
 
     total_results = len(all_results)
+
+    if total_results == 0:
+        result_text = no_files_message(session["query"])
+        keyboard = no_files_keyboard(session["query"])
+        if callback_message:
+            edit_search_message(
+                callback_message["chat"]["id"],
+                callback_message["message_id"],
+                result_text,
+                keyboard
+            )
+        return result_text, keyboard
+
     total_pages = max(
         1,
         (total_results + PAGE_SIZE - 1) // PAGE_SIZE
@@ -1453,6 +1494,16 @@ def handle_update(update):
         started = time.time()
         results = search_movies(text)
         elapsed = time.time() - started
+
+        if not results:
+            send_text(
+                chat_id,
+                no_files_message(text),
+                no_files_keyboard(text),
+                reply_to_message_id=message.get("message_id"),
+                parse_mode="HTML"
+            )
+            return
 
         token = create_search_session(
             chat_id,
