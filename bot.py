@@ -154,6 +154,35 @@ def delete_movie(movie_id):
         ).fetchone()
 
 
+
+def count_latest_movies(limit):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS total FROM ("
+            "SELECT id FROM movies ORDER BY id DESC LIMIT %s"
+            ") AS latest",
+            (limit,)
+        ).fetchone()
+        return row["total"]
+
+
+def delete_latest_movies(limit):
+    """Remove the newest database records only; Telegram/channel copies remain."""
+    with db() as conn:
+        return conn.execute(
+            """
+            DELETE FROM movies
+            WHERE id IN (
+                SELECT id FROM movies
+                ORDER BY id DESC
+                LIMIT %s
+            )
+            RETURNING id, title
+            """,
+            (limit,)
+        ).fetchall()
+
+
 def get_channel():
     return get_setting("channel_id")
 
@@ -1159,6 +1188,42 @@ def handle_callback(callback):
     message = callback.get("message", {})
     chat_id = message.get("chat", {}).get("id")
 
+    # ADMIN BULK DELETE CONFIRMATION
+    if data.startswith("dellatestconfirm:") or data.startswith("dellatestcancel:"):
+        action, raw_limit = data.split(":", 1)
+        if user_id != ADMIN_ID:
+            answer_callback(callback_id, "Admin only.")
+            return
+        if not raw_limit.isdigit() or int(raw_limit) < 1 or int(raw_limit) > 10000:
+            answer_callback(callback_id, "Invalid number.")
+            return
+
+        limit = int(raw_limit)
+        if action == "dellatestcancel":
+            answer_callback(callback_id, "Cancelled.")
+            tg("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": message.get("message_id"),
+                "text": "❌ Latest-file deletion cancelled."
+            })
+            return
+
+        deleted_rows = delete_latest_movies(limit)
+        answer_callback(callback_id, f"Deleted {len(deleted_rows)} file records.")
+        result_text = (
+            "✅ <b>LATEST FILES REMOVED FROM SEARCH</b>\\n\\n"
+            f"🗑️ Requested: <code>{limit}</code>\\n"
+            f"✅ Deleted: <code>{len(deleted_rows)}</code>\\n\\n"
+            "Only database records were removed. Telegram/channel copies remain."
+        )
+        tg("editMessageText", {
+            "chat_id": chat_id,
+            "message_id": message.get("message_id"),
+            "text": result_text,
+            "parse_mode": "HTML"
+        })
+        return
+
     # ADMIN DELETE CONFIRMATION
     if data.startswith("delconfirm:") or data.startswith("delcancel:"):
         action, raw_id = data.split(":", 1)
@@ -1535,6 +1600,46 @@ def handle_update(update):
                 f"🆔 ID: <code>{movie_id}</code>\n"
                 f"📁 {html.escape(movie['title'])}\n\n"
                 "This removes the record from the bot database. Existing Telegram/channel copies are not deleted.",
+                keyboard,
+                parse_mode="HTML"
+            )
+            return
+
+        # ADMIN: remove the newest N movie records from search, with confirmation.
+        if text.startswith("/delete_latest") and user.get("id") == ADMIN_ID:
+            parts = text.split()
+            if len(parts) != 2 or not parts[1].isdigit():
+                send_text(
+                    chat_id,
+                    "Usage: <code>/delete_latest 130</code>\\n"
+                    "This removes the newest uploaded records from bot search only.",
+                    parse_mode="HTML"
+                )
+                return
+
+            limit = int(parts[1])
+            if limit < 1 or limit > 10000:
+                send_text(chat_id, "❌ Number must be between 1 and 10000.")
+                return
+
+            available = count_latest_movies(limit)
+            if available == 0:
+                send_text(chat_id, "❌ No file records found in the database.")
+                return
+
+            keyboard = {
+                "inline_keyboard": [[
+                    {"text": "🗑️ YES, DELETE", "callback_data": f"dellatestconfirm:{limit}"},
+                    {"text": "❌ CANCEL", "callback_data": f"dellatestcancel:{limit}"}
+                ]]
+            }
+            send_text(
+                chat_id,
+                "⚠️ <b>CONFIRM LATEST FILE DELETION</b>\\n\\n"
+                f"Requested: <code>{limit}</code>\\n"
+                f"Available to delete: <code>{available}</code>\\n\\n"
+                "The newest records (highest IDs) will be removed from bot search. "
+                "Old records will remain. Telegram/channel copies will NOT be deleted.",
                 keyboard,
                 parse_mode="HTML"
             )
