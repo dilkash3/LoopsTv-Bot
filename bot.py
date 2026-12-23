@@ -145,6 +145,15 @@ def get_movie(movie_id):
         ).fetchone()
 
 
+def delete_movie(movie_id):
+    """Delete only the database record; Telegram/channel copies remain."""
+    with db() as conn:
+        return conn.execute(
+            "DELETE FROM movies WHERE id = %s RETURNING id, title",
+            (movie_id,)
+        ).fetchone()
+
+
 def get_channel():
     return get_setting("channel_id")
 
@@ -514,9 +523,7 @@ def create_search_result(
         f"⏱️ <b>RESULT IN:</b> {elapsed:.2f} Seconds",
         f"📝 <b>REQUESTED BY:</b> "
         f"{html.escape(requested_by_name(user))}",
-        "⚜️ <b>POWERED BY:</b> ⚡ LoopsTV",
         "",
-        "<b>Your Requested Files Are Here</b>",
         ""
     ]
 
@@ -848,7 +855,7 @@ def send_verification_all(chat_id, token, user):
 def send_verified_message(chat_id, movie_id=None, token=None, user_id=None):
     message = (
         "<b>ʏᴏᴜ ʜᴀᴠᴇ ᴄᴏᴍᴘʟᴇᴛᴇᴅ ᴛʜᴇ "
-        "1ꜱᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ✓</b>\\n\\n"
+        "1ꜱᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ✓</b>\n\n"
         "<b>ɴᴏᴡ ʏᴏᴜ ʜᴀᴠᴇ ᴜɴʟɪᴍɪᴛᴇᴅ ᴀᴄᴄᴇꜱꜱ "
         "ᴜɴᴛɪʟ ɴᴇxᴛ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ.</b>"
     )
@@ -930,12 +937,11 @@ def send_one_file(chat_id, movie):
     method = methods.get(movie["file_type"], "sendDocument")
 
     caption = (
-        f"🎬 <b>{html.escape(movie['title'])}</b>\n"
+        '🎬 <b><a href="https://t.me/LoopsTv">'
+        + html.escape(movie["title"]) + '</a></b>\n'
         "<b>-LoopsTv</b>\n"
-        '<b>⚡️<a href="' + BACKUP_LINK + '">'
-        "Join Backup channel 💪🏼</a></b>\n"
-        '<b><a href="' + BACKUP_LINK + '">'
-        "Join Backup channel 💪🏼</a></b>"
+        '<b>⚡️<a href="https://t.me/LoopsTv">'
+        "Join: https://t.me/LoopsTv</a></b>"
     )
 
     media_key = {
@@ -1152,6 +1158,43 @@ def handle_callback(callback):
     user_id = user.get("id")
     message = callback.get("message", {})
     chat_id = message.get("chat", {}).get("id")
+
+    # ADMIN DELETE CONFIRMATION
+    if data.startswith("delconfirm:") or data.startswith("delcancel:"):
+        action, raw_id = data.split(":", 1)
+        if user_id != ADMIN_ID:
+            answer_callback(callback_id, "Admin only.")
+            return
+        if not raw_id.isdigit():
+            answer_callback(callback_id, "Invalid file ID.")
+            return
+        movie_id = int(raw_id)
+        if action == "delcancel":
+            answer_callback(callback_id, "Cancelled.")
+            tg("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": message.get("message_id"),
+                "text": "❌ File deletion cancelled."
+            })
+            return
+        deleted = delete_movie(movie_id)
+        answer_callback(callback_id, "Deleted." if deleted else "File not found.")
+        if deleted:
+            result_text = (
+                "✅ <b>FILE DELETED FROM DATABASE</b>\n\n"
+                f"🆔 ID: <code>{movie_id}</code>\n"
+                f"📁 {html.escape(deleted['title'])}\n\n"
+                "Telegram/channel copies, if any, were not deleted."
+            )
+        else:
+            result_text = "❌ File record was not found."
+        tg("editMessageText", {
+            "chat_id": chat_id,
+            "message_id": message.get("message_id"),
+            "text": result_text,
+            "parse_mode": "HTML"
+        })
+        return
 
     # SINGLE FILE VERIFICATION
     if data.startswith("verify:"):
@@ -1462,6 +1505,41 @@ def handle_update(update):
             )
             return
 
+        # ADMIN: safely delete an incorrect movie record from PostgreSQL.
+        if text.startswith("/deletefile") and user.get("id") == ADMIN_ID:
+            parts = text.split()
+            if len(parts) != 2 or not parts[1].isdigit():
+                send_text(
+                    chat_id,
+                    "Usage: <code>/deletefile ID</code>\n"
+                    "Example: <code>/deletefile 1279</code>",
+                    parse_mode="HTML"
+                )
+                return
+
+            movie_id = int(parts[1])
+            movie = get_movie(movie_id)
+            if not movie:
+                send_text(chat_id, f"❌ File ID <code>{movie_id}</code> not found.", parse_mode="HTML")
+                return
+
+            keyboard = {
+                "inline_keyboard": [[
+                    {"text": "🗑️ YES, DELETE", "callback_data": f"delconfirm:{movie_id}"},
+                    {"text": "❌ CANCEL", "callback_data": f"delcancel:{movie_id}"}
+                ]]
+            }
+            send_text(
+                chat_id,
+                "⚠️ <b>Confirm file deletion</b>\n\n"
+                f"🆔 ID: <code>{movie_id}</code>\n"
+                f"📁 {html.escape(movie['title'])}\n\n"
+                "This removes the record from the bot database. Existing Telegram/channel copies are not deleted.",
+                keyboard,
+                parse_mode="HTML"
+            )
+            return
+
         if text == "/setchannel" and user.get("id") == ADMIN_ID:
             send_text(
                 chat_id,
@@ -1595,4 +1673,3 @@ webhook_result = tg("setWebhook", {
 })
 
 print("Webhook setup:", webhook_result)
-
