@@ -348,6 +348,54 @@ def clean_name(name):
     return " ".join(name.split())
 
 
+def clean_movie_title(raw_title):
+    """Keep the actual media title and remove old branding/footer lines."""
+    if not raw_title:
+        return ""
+
+    kept_lines = []
+    for line in str(raw_title).replace("\r", "").splitlines():
+        value = line.strip()
+        lower = value.lower()
+
+        if not value:
+            continue
+        if "powered by" in lower or "aapkafreetv" in lower:
+            continue
+        if re.match(r"^\s*⚡️?\s*join\s*:", lower):
+            continue
+        if re.fullmatch(r"-?\s*loops\s*tv", lower):
+            continue
+
+        kept_lines.append(value)
+
+    return "\n".join(kept_lines).strip()
+
+
+def count_titles_to_clean():
+    with db() as conn:
+        rows = conn.execute("SELECT title FROM movies").fetchall()
+    return sum(
+        1 for row in rows
+        if clean_movie_title(row["title"]) != row["title"]
+    )
+
+
+def clean_all_movie_titles():
+    updated = 0
+    with db() as conn:
+        rows = conn.execute("SELECT id, title FROM movies").fetchall()
+        for row in rows:
+            cleaned = clean_movie_title(row["title"])
+            if cleaned and cleaned != row["title"]:
+                conn.execute(
+                    "UPDATE movies SET title = %s WHERE id = %s",
+                    (cleaned, row["id"])
+                )
+                updated += 1
+    return updated
+
+
 def get_bot_username():
     global BOT_USERNAME
 
@@ -547,37 +595,16 @@ def create_search_result(
     page=1,
     total_pages=1
 ):
-    lines = [
-        f"🏷️ <b>TITLE:</b> {html.escape(query)}",
-        f"⏱️ <b>RESULT IN:</b> {elapsed:.2f} Seconds",
-        f"📝 <b>REQUESTED BY:</b> "
-        f"{html.escape(requested_by_name(user))}",
-        "",
-        ""
-    ]
-
+    # In the group, show only the clickable movie titles.
     bot_username = get_bot_username()
     movie_links = []
 
-    for index, movie in enumerate(
-        results,
-        start=((page - 1) * PAGE_SIZE) + 1
-    ):
+    for movie in results:
         link = f"https://t.me/{bot_username}?start={movie['id']}"
-        title = html.escape(movie["title"])
-        size = format_size(movie["file_size"])
+        title = html.escape(clean_movie_title(movie["title"]) or movie["title"])
+        movie_links.append(f'<a href="{link}"><b>{title}</b></a>')
 
-        movie_links.append(
-            f'<a href="{link}"><b>{index}. [{size}] {title}</b></a>'
-        )
-
-    lines.append(
-        "\n\n".join(movie_links)
-        if movie_links else "❌ NO FILES FOUND"
-    )
-
-    lines.extend(["", f"<b>Page {page}/{total_pages}</b>"])
-    return "\n".join(lines)
+    return "\n\n".join(movie_links) if movie_links else "❌ NO FILES FOUND"
 
 
 # ==================================================
@@ -965,12 +992,11 @@ def send_one_file(chat_id, movie):
 
     method = methods.get(movie["file_type"], "sendDocument")
 
+    clean_title = clean_movie_title(movie["title"]) or movie["title"]
     caption = (
-        '🎬 <b><a href="https://t.me/LoopsTv">'
-        + html.escape(movie["title"]) + '</a></b>\n'
-        "<b>-LoopsTv</b>\n"
-        '<b>⚡️<a href="https://t.me/LoopsTv">'
-        "Join: https://t.me/LoopsTv</a></b>"
+        "<b>" + html.escape(clean_title) + "</b>\n\n"
+        "LoopsTv\n"
+        '⚡️Join: <a href="https://t.me/LoopsTv">LOOPSTV</a>'
     )
 
     media_key = {
@@ -1096,14 +1122,14 @@ def receive_upload(message):
     file_id = None
     file_type = None
     file_size = 0
-    title = caption.strip()
+    title = clean_movie_title(caption)
 
     if message.get("document"):
         media = message["document"]
         file_id = media["file_id"]
         file_type = "document"
         file_size = media.get("file_size", 0)
-        title = title or media.get("file_name", "Unknown File")
+        title = title or clean_movie_title(media.get("file_name", "Unknown File"))
 
     elif message.get("video"):
         media = message["video"]
@@ -1117,7 +1143,7 @@ def receive_upload(message):
         file_id = media["file_id"]
         file_type = "audio"
         file_size = media.get("file_size", 0)
-        title = title or media.get("title", "Audio")
+        title = title or clean_movie_title(media.get("title", "Audio"))
 
     elif message.get("photo"):
         media = message["photo"][-1]
@@ -1187,6 +1213,35 @@ def handle_callback(callback):
     user_id = user.get("id")
     message = callback.get("message", {})
     chat_id = message.get("chat", {}).get("id")
+
+    # ADMIN TITLE CLEANUP CONFIRMATION
+    if data in ("cleantitlesconfirm", "cleantitlescancel"):
+        if user_id != ADMIN_ID:
+            answer_callback(callback_id, "Admin only.")
+            return
+
+        if data == "cleantitlescancel":
+            answer_callback(callback_id, "Cancelled.")
+            tg("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": message.get("message_id"),
+                "text": "❌ Title cleanup cancelled."
+            })
+            return
+
+        updated = clean_all_movie_titles()
+        answer_callback(callback_id, f"Cleaned {updated} titles.")
+        tg("editMessageText", {
+            "chat_id": chat_id,
+            "message_id": message.get("message_id"),
+            "text": (
+                "✅ <b>TITLE CLEANUP COMPLETE</b>\n\n"
+                f"Updated titles: <code>{updated}</code>\n"
+                "Movie files and file IDs were not deleted."
+            ),
+            "parse_mode": "HTML"
+        })
+        return
 
     # ADMIN BULK DELETE CONFIRMATION
     if data.startswith("dellatestconfirm:") or data.startswith("dellatestcancel:"):
@@ -1567,6 +1622,30 @@ def handle_update(update):
                 chat_id,
                 "👋 Welcome to LoopsTV!\n\n"
                 "Please open a movie file link from the search results."
+            )
+            return
+
+        # ADMIN: clean branding/footer text from existing database titles.
+        if text == "/clean_titles" and user.get("id") == ADMIN_ID:
+            dirty_count = count_titles_to_clean()
+            if dirty_count == 0:
+                send_text(chat_id, "✅ No extra branding text found in saved titles.")
+                return
+
+            keyboard = {
+                "inline_keyboard": [[
+                    {"text": "✅ YES, CLEAN TITLES", "callback_data": "cleantitlesconfirm"},
+                    {"text": "❌ CANCEL", "callback_data": "cleantitlescancel"}
+                ]]
+            }
+            send_text(
+                chat_id,
+                "⚠️ <b>CONFIRM TITLE CLEANUP</b>\n\n"
+                f"Titles to update: <code>{dirty_count}</code>\n\n"
+                "This removes old Powered By / LoopsTv / Join footer lines "
+                "from database titles only. Movie files and file IDs will remain.",
+                keyboard,
+                parse_mode="HTML"
             )
             return
 
