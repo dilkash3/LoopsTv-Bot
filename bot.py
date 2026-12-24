@@ -349,18 +349,42 @@ def clean_name(name):
 
 
 def clean_movie_title(raw_title):
-    """Keep the complete movie/show title; remove only the LoopsTv bot tag."""
+    """Return only the media title, removing branding and promotional text."""
     if not raw_title:
         return ""
 
-    title = str(raw_title).strip()
+    kept_lines = []
+    for line in str(raw_title).replace("\r", "").splitlines():
+        value = line.strip()
+        if not value:
+            continue
 
-    # Remove only the bot username/tag. Do not strip quality, year, language,
-    # episode/season details, release information, or any other title text.
-    title = re.sub(r"(?i)@?LoopsTv[_ ]?Bot\.?(?=$|[\s._-])", "", title)
-    title = re.sub(r"\s+", " ", title).strip(" \t-–—|:")
+        lower = value.lower()
 
-    return title
+        # Entire lines that are clearly branding, not part of the title.
+        if "powered by" in lower or "aapkafreetv" in lower:
+            continue
+        if re.fullmatch(r"[-\s⚡️]*join\s+backup\s+channel.*", lower):
+            continue
+        if re.fullmatch(r"[-\s]*loops\s*tv", lower):
+            continue
+
+        # Remove branding fragments while preserving the actual title.
+        value = re.sub(r"https?://t\.me/\+?[A-Za-z0-9_/-]+", "", value, flags=re.IGNORECASE)
+        value = re.sub(r"@LoopsTv_Bot", "", value, flags=re.IGNORECASE)
+        value = re.sub(r"\bLoopsTv_bot\.py\b", "", value, flags=re.IGNORECASE)
+        value = re.sub(r"\bJoin\s+Backup\s+Channel\b", "", value, flags=re.IGNORECASE)
+        value = re.sub(r"\\s*[-|]\\s*LoopsTv$", "", value, flags=re.IGNORECASE)
+        if re.fullmatch(r"[-\\s]*LoopsTv", value, flags=re.IGNORECASE):
+            value = ""
+
+        value = re.sub(r"\s*[|•]+\s*", " ", value)
+        value = re.sub(r"\s{2,}", " ", value).strip(" -|•_")
+
+        if value:
+            kept_lines.append(value)
+
+    return "\n".join(kept_lines).strip()
 
 
 def count_titles_to_clean():
@@ -983,11 +1007,11 @@ def send_one_file(chat_id, movie):
 
     method = methods.get(movie["file_type"], "sendDocument")
 
-    clean_title = clean_movie_title(movie["title"]) or movie["title"]
+    clean_title = clean_movie_title(movie["title"]) or "Untitled"
     caption = (
         "<b>" + html.escape(clean_title) + "</b>\n\n"
-        "LoopsTv\n"
-        '⚡️Join: <a href="https://t.me/LoopsTv">LOOPSTV</a>'
+        '<a href="https://t.me/LoopsTv">LoopsTv</a>\n'
+        '⚡️Join: <a href="https://t.me/LoopsTv">LoopsTv</a>'
     )
 
     media_key = {
@@ -1020,8 +1044,8 @@ def deliver_file(chat_id, movie, verified_message_id=None):
     warning_result = send_text(
         chat_id,
         "⚠️ ᴛʜɪꜱ ᴍᴏᴠɪᴇ ꜰɪʟᴇ/ᴠɪᴅᴇᴏ "
-        "ᴡɪʟʟ ʙᴇ ᴅᴇʟᴇᴛᴇᴅ ɪɴ 5 ᴍɪɴᴜᴛᴇ\n\n"
-        "ᴘʟᴇᴀꜱᴇ ᴘᴏʀᴡᴀʀᴅ ᴛʜɪꜱ ꜰɪʟᴇ ᴛᴏ "
+        "ᴡɪʟʟ ʙᴇ ᴅᴇʟᴇᴛᴇᴅ ɪɴ 5 ᴍɪɴᴜᴛᴇꜱ.\n\n"
+        "ᴘʟᴇᴀꜱᴇ ꜰᴏʀᴡᴀʀᴅ ᴛʜɪꜱ ꜰɪʟᴇ ᴛᴏ "
         "ꜱᴏᴍᴇᴡʜᴇʀᴇ ᴇʟꜱᴇ & ꜱᴛᴀʀᴛ "
         "ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ ᴛʜᴇʀᴇ"
     )
