@@ -2,6 +2,7 @@ import os
 import re
 import time
 import uuid
+import secrets
 import html
 import threading
 import requests
@@ -29,6 +30,9 @@ WEBHOOK_SECRET = BOT_TOKEN.replace(":", "")
 
 BACKUP_LINK = "https://t.me/+1ayebiUkHWg2MmI1"
 HOW_TO_VERIFY_LINK = "https://t.me/How_opens/3"
+AROLINK_API_TOKEN = os.environ.get("AROLINK_API_TOKEN", "").strip()
+AROLINK_API_URL = "https://arolinks.com/st"
+VERIFY_TOKEN_MINUTES = 10
 
 BOT_USERNAME = None
 IST = ZoneInfo("Asia/Kolkata")
@@ -71,6 +75,18 @@ def init_db():
             CREATE TABLE IF NOT EXISTS user_verifications (
                 user_id BIGINT PRIMARY KEY,
                 verified_date DATE NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS arolink_tokens (
+                token TEXT PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                movie_id INTEGER NULL,
+                session_token TEXT NULL,
+                expires_at TIMESTAMP NOT NULL,
+                used_at TIMESTAMP NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
@@ -825,37 +841,89 @@ def season_keyboard(token):
 
 
 # ==================================================
-# VERIFICATION KEYBOARDS
+# AROLINK ONE-TIME VERIFICATION TOKENS
 # ==================================================
 
-def verification_keyboard(movie_id, user_id):
+def create_arolink_token(user_id, movie_id=None, session_token=None):
+    token = secrets.token_urlsafe(15).replace("-", "").replace("_", "")[:20]
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO arolink_tokens
+            (token, user_id, movie_id, session_token, expires_at)
+            VALUES (%s, %s, %s, %s, NOW() + (%s * INTERVAL '1 minute'))
+        """, (token, user_id, movie_id, session_token, VERIFY_TOKEN_MINUTES))
+    return token
+
+
+def consume_arolink_token(token, user_id):
+    # Atomic one-time consume: wrong user, expired, or already-used tokens fail.
+    with db() as conn:
+        row = conn.execute("""
+            UPDATE arolink_tokens
+            SET used_at = NOW()
+            WHERE token = %s AND user_id = %s
+              AND used_at IS NULL AND expires_at > NOW()
+            RETURNING movie_id, session_token
+        """, (token, user_id)).fetchone()
+    return row
+
+
+def make_arolink_url(user_id, movie_id=None, session_token=None):
+    if not AROLINK_API_TOKEN:
+        raise RuntimeError("Render environment variable AROLINK_API_TOKEN is missing")
+
+    token = create_arolink_token(user_id, movie_id, session_token)
+    destination = f"https://t.me/{get_bot_username()}?start=v_{token}"
+
+    # Arolinks Quick Link API: API token + destination URL.
+    response = requests.get(
+        AROLINK_API_URL,
+        params={"api": AROLINK_API_TOKEN, "url": destination},
+        timeout=20
+    )
+    response.raise_for_status()
+
+    body = response.text.strip()
+    short_url = ""
+    try:
+        data = response.json()
+        if isinstance(data, str):
+            short_url = data.strip()
+        elif isinstance(data, dict):
+            for key in ("shortenedUrl", "shortened_url", "short_url", "shorturl", "short", "url", "link"):
+                value = data.get(key)
+                if isinstance(value, str) and value.startswith("http"):
+                    short_url = value
+                    break
+            if not short_url:
+                nested = data.get("data") or data.get("result")
+                if isinstance(nested, dict):
+                    for key in ("shortenedUrl", "shortened_url", "short_url", "shorturl", "short", "url", "link"):
+                        value = nested.get(key)
+                        if isinstance(value, str) and value.startswith("http"):
+                            short_url = value
+                            break
+    except ValueError:
+        pass
+
+    if not short_url and body.startswith("http"):
+        short_url = body.split()[0].strip('"\'')
+    if not short_url:
+        raise RuntimeError("Arolink API response did not contain a short URL: " + body[:300])
+    return short_url
+
+
+def verification_keyboard(short_url):
     return {
         "inline_keyboard": [
-            [{
-                "text": "♻️ CLICK HERE TO VERIFY ♻️",
-                "callback_data": f"verify:{movie_id}:{user_id}"
-            }],
-            [{
-                "text": "⁉️ HOW TO VERIFY ⁉️",
-                "url": HOW_TO_VERIFY_LINK
-            }]
+            [{"text": "♻️ CLICK HERE TO VERIFY ♻️", "url": short_url}],
+            [{"text": "⁉️ HOW TO VERIFY ⁉️", "url": HOW_TO_VERIFY_LINK}]
         ]
     }
 
 
-def verification_all_keyboard(token, user_id):
-    return {
-        "inline_keyboard": [
-            [{
-                "text": "♻️ CLICK HERE TO VERIFY ♻️",
-                "callback_data": f"verifyall:{token}:{user_id}"
-            }],
-            [{
-                "text": "⁉️ HOW TO VERIFY ⁉️",
-                "url": HOW_TO_VERIFY_LINK
-            }]
-        ]
-    }
+def verification_all_keyboard(short_url):
+    return verification_keyboard(short_url)
 
 
 # ==================================================
@@ -864,6 +932,11 @@ def verification_all_keyboard(token, user_id):
 
 def send_verification(chat_id, movie_id, user):
     mention = user_mention(user)
+    try:
+        short_url = make_arolink_url(user["id"], movie_id=int(movie_id))
+    except Exception as e:
+        print("Arolink link error:", repr(e))
+        return send_text(chat_id, "❌ Verification link abhi generate nahi ho paya. Please thodi der baad try karein.")
 
     message = (
         f"👋 <b><i>ʜᴇʟʟᴏ {mention},</i></b>\n\n"
@@ -876,47 +949,50 @@ def send_verification(chat_id, movie_id, user):
         '<a href="https://t.me/LoopsTv_Bot">'
         "<b><i>#ᴘʀᴏɢʀᴇꜱꜱ</i></b></a>"
         " <b><i>1/3 ✓</i></b>\n\n"
-        "<b><i>"
-        "🚀 ᴡᴀɴᴛ ɪɴꜱᴛᴀɴᴛ ᴀᴄᴄᴇꜱꜱ ᴛᴏ "
+        "<b><i>🚀 ᴡᴀɴᴛ ɪɴꜱᴛᴀɴᴛ ᴀᴄᴄᴇꜱꜱ ᴛᴏ "
         "ᴅɪʀᴇᴄᴛ ꜰɪʟᴇꜱ ᴡɪᴛʜᴏᴜᴛ ᴠᴇʀɪꜰʏɪɴɢ? "
-        "ᴜᴘɢʀᴀᴅᴇ ᴛᴏ ᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ "
-        "ꜱᴇʀᴠɪᴄᴇ ᴛᴏᴅᴀʏ."
-        "</i></b>"
+        "ᴜᴘɢʀᴀᴅᴇ ᴛᴏ ᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ꜱᴇʀᴠɪᴄᴇ ᴛᴏᴅᴀʏ.</i></b>"
     )
-
-    return send_text(
-        chat_id,
-        message,
-        verification_keyboard(movie_id, user["id"]),
-        parse_mode="HTML"
-    )
+    return send_text(chat_id, message, verification_keyboard(short_url), parse_mode="HTML")
 
 
 def send_verification_all(chat_id, token, user):
     mention = user_mention(user)
+    try:
+        short_url = make_arolink_url(user["id"], session_token=token)
+    except Exception as e:
+        print("Arolink link error:", repr(e))
+        return send_text(chat_id, "❌ Verification link abhi generate nahi ho paya. Please thodi der baad try karein.")
 
     message = (
         f"👋 <b><i>ʜᴇʟʟᴏ {mention},</i></b>\n\n"
-        "<b><i>"
-        "ʏᴏᴜʀ ᴅᴀɪʟʏ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ɪꜱ ᴘᴇɴᴅɪɴɢ. "
-        "ᴄʟɪᴄᴋ ᴠᴇʀɪꜰʏ ʙᴇʟᴏᴡ ᴛᴏ ᴜɴʟᴏᴄᴋ "
-        "ʏᴏᴜʀ ʀᴇQᴜᴇꜱᴛᴇᴅ ꜰɪʟᴇꜱ."
-        "</i></b>\n\n"
-        '<a href="https://t.me/LoopsTv_Bot">'
-        "<b><i>#ᴘʀᴏɢʀᴇꜱꜱ</i></b></a>"
+        "<b><i>ʏᴏᴜʀ ᴅᴀɪʟʏ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ɪꜱ ᴘᴇɴᴅɪɴɢ. "
+        "ᴄʟɪᴄᴋ ᴠᴇʀɪꜰʏ ʙᴇʟᴏᴡ ᴛᴏ ᴜɴʟᴏᴄᴋ ʏᴏᴜʀ ʀᴇQᴜᴇꜱᴛᴇᴅ ꜰɪʟᴇꜱ.</i></b>\n\n"
+        '<a href="https://t.me/LoopsTv_Bot"><b><i>#ᴘʀᴏɢʀᴇꜱꜱ</i></b></a>'
         " <b><i>1/3 ✓</i></b>\n\n"
-        "<b><i>"
-        "🚀 ᴄᴏᴍᴘʟᴇᴛᴇ ᴅᴀɪʟʏ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ "
-        "ᴛᴏ ɢᴇᴛ ʏᴏᴜʀ ꜰɪʟᴇꜱ."
-        "</i></b>"
+        "<b><i>🚀 ᴄᴏᴍᴘʟᴇᴛᴇ ᴅᴀɪʟʏ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ᴛᴏ ɢᴇᴛ ʏᴏᴜʀ ꜰɪʟᴇꜱ.</i></b>"
     )
+    return send_text(chat_id, message, verification_all_keyboard(short_url), parse_mode="HTML")
 
-    return send_text(
-        chat_id,
-        message,
-        verification_all_keyboard(token, user["id"]),
-        parse_mode="HTML"
-    )
+
+def complete_arolink_return(chat_id, user, token):
+    row = consume_arolink_token(token, user["id"])
+    if not row:
+        send_text(chat_id, "❌ Verification link invalid, expired, ya pehle use ho chuka hai. Movie link dobara open karke verify karein.")
+        return
+
+    # Daily access is still valid until midnight IST. The 10-minute expiry
+    # applies only to this one-time return token.
+    save_user_verification(user["id"])
+    if row["movie_id"] is not None:
+        send_verified_message(chat_id, movie_id=row["movie_id"], user_id=user["id"])
+    elif row["session_token"]:
+        if not get_search_session(row["session_token"]):
+            send_text(chat_id, "❌ Search session expired. Search again.")
+            return
+        send_verified_message(chat_id, token=row["session_token"], user_id=user["id"])
+    else:
+        send_text(chat_id, "❌ Invalid verification request. Search again.")
 
 
 # ==================================================
@@ -1331,34 +1407,9 @@ def handle_callback(callback):
         })
         return
 
-    # SINGLE FILE VERIFICATION
-    if data.startswith("verify:"):
-        parts = data.split(":")
-
-        if len(parts) != 3:
-            answer_callback(callback_id, "Invalid request.")
-            return
-
-        movie_id = parts[1]
-
-        try:
-            owner_id = int(parts[2])
-        except ValueError:
-            answer_callback(callback_id, "Invalid user.")
-            return
-
-        if user_id != owner_id:
-            answer_callback(callback_id, "This button is not for you.")
-            return
-
-        answer_callback(callback_id)
-        save_user_verification(user_id)
-
-        send_verified_message(
-            chat_id,
-            movie_id=movie_id,
-            user_id=user_id
-        )
+    # Old verification callbacks are rejected; verification now goes through Arolink.
+    if data.startswith("verify:") or data.startswith("verifyall:"):
+        answer_callback(callback_id, "Please use the Arolink verification link.")
         return
 
     # SINGLE FILE GET
@@ -1399,44 +1450,6 @@ def handle_callback(callback):
         else:
             send_text(chat_id, "❌ File not found.")
 
-        return
-
-    # SEND ALL VERIFICATION
-    if data.startswith("verifyall:"):
-        parts = data.split(":")
-
-        if len(parts) != 3:
-            answer_callback(callback_id, "Invalid request.")
-            return
-
-        token = parts[1]
-
-        try:
-            owner_id = int(parts[2])
-        except ValueError:
-            answer_callback(callback_id, "Invalid user.")
-            return
-
-        # Verification button belongs to the user who opened SEND ALL.
-        if user_id != owner_id:
-            answer_callback(callback_id, "This button is not for you.")
-            return
-
-        session = get_search_session(token)
-
-        # Do not compare with session creator.
-        if not session:
-            answer_callback(callback_id, "Search session expired.")
-            return
-
-        answer_callback(callback_id)
-        save_user_verification(user_id)
-
-        send_verified_message(
-            chat_id,
-            token=token,
-            user_id=user_id
-        )
         return
 
     # SEND ALL FILES
@@ -1590,6 +1603,11 @@ def handle_update(update):
         if text.startswith("/start"):
             parts = text.split(maxsplit=1)
             payload = parts[1] if len(parts) > 1 else ""
+
+            # One-time Arolink return deep link.
+            if payload.startswith("v_"):
+                complete_arolink_return(chat_id, user, payload[2:])
+                return
 
             if payload == "removeads":
                 send_text(
