@@ -930,6 +930,23 @@ def verification_all_keyboard(short_url):
 # SEND VERIFICATION
 # ==================================================
 
+def schedule_message_delete(chat_id, message_id, delay=DELETE_AFTER_SECONDS):
+    """Delete a temporary bot message after the configured delay."""
+    if not message_id:
+        return
+
+    def worker():
+        time.sleep(delay)
+        result = tg("deleteMessage", {
+            "chat_id": chat_id,
+            "message_id": message_id
+        })
+        if not result.get("ok"):
+            print("Temporary message delete failed:", result)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 def send_verification(chat_id, movie_id, user):
     mention = user_mention(user)
     try:
@@ -953,7 +970,10 @@ def send_verification(chat_id, movie_id, user):
         "ᴅɪʀᴇᴄᴛ ꜰɪʟᴇꜱ ᴡɪᴛʜᴏᴜᴛ ᴠᴇʀɪꜰʏɪɴɢ? "
         "ᴜᴘɢʀᴀᴅᴇ ᴛᴏ ᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ꜱᴇʀᴠɪᴄᴇ ᴛᴏᴅᴀʏ.</i></b>"
     )
-    return send_text(chat_id, message, verification_keyboard(short_url), parse_mode="HTML")
+    result = send_text(chat_id, message, verification_keyboard(short_url), parse_mode="HTML")
+    if result.get("ok"):
+        schedule_message_delete(chat_id, result.get("result", {}).get("message_id"))
+    return result
 
 
 def send_verification_all(chat_id, token, user):
@@ -972,7 +992,10 @@ def send_verification_all(chat_id, token, user):
         " <b><i>1/3 ✓</i></b>\n\n"
         "<b><i>🚀 ᴄᴏᴍᴘʟᴇᴛᴇ ᴅᴀɪʟʏ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ᴛᴏ ɢᴇᴛ ʏᴏᴜʀ ꜰɪʟᴇꜱ.</i></b>"
     )
-    return send_text(chat_id, message, verification_all_keyboard(short_url), parse_mode="HTML")
+    result = send_text(chat_id, message, verification_all_keyboard(short_url), parse_mode="HTML")
+    if result.get("ok"):
+        schedule_message_delete(chat_id, result.get("result", {}).get("message_id"))
+    return result
 
 
 def complete_arolink_return(chat_id, user, token):
