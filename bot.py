@@ -5,6 +5,7 @@ import uuid
 import secrets
 import html
 import threading
+from difflib import SequenceMatcher
 import requests
 import psycopg
 from urllib.parse import quote_plus
@@ -694,6 +695,61 @@ def detect_season(title):
 # MOVIE SEARCH
 # ==================================================
 
+def title_match_score(query, raw_title):
+    """Match complete titles, partial word searches, and small spelling mistakes."""
+    q = clean_name(query)
+    title = clean_name(clean_movie_title(raw_title) or raw_title)
+
+    if not q or not title:
+        return 0.0
+
+    # Exact phrase or a continuous part of the saved title.
+    if q == title or q in title:
+        return 1.0
+
+    ignored_query_words = {"the", "and", "a", "an", "of", "movie", "movies", "film", "films", "web", "series", "show", "shows"}
+    query_words = [word for word in q.split() if word not in ignored_query_words]
+    title_words = title.split()
+
+    if not query_words:
+        return 0.0
+
+    matched = 0
+    fuzzy_total = 0.0
+
+    for query_word in query_words:
+        best = 0.0
+        for title_word in title_words:
+            if title_word == query_word:
+                best = 1.0
+                break
+
+            # A user may enter only the beginning of a title word.
+            if len(query_word) >= 3 and title_word.startswith(query_word):
+                best = max(best, 0.97)
+                continue
+
+            # Allow small typos, but avoid fuzzy matches for very short words.
+            if len(query_word) >= 4:
+                ratio = SequenceMatcher(None, query_word, title_word).ratio()
+                minimum = 0.78 if len(query_word) >= 5 else 0.84
+                if ratio >= minimum:
+                    best = max(best, ratio)
+
+        if best:
+            matched += 1
+            fuzzy_total += best
+
+    # For one-word searches, that word must match. For longer searches,
+    # allow one or two extra/incorrect words while requiring most of the
+    # meaningful title words to match.
+    required_matches = 1 if len(query_words) == 1 else (2 * len(query_words) + 2) // 3
+    if matched < required_matches:
+        return 0.0
+
+    return fuzzy_total / len(query_words)
+
+
 def search_movies(query, language="", quality="", season=""):
     q = clean_name(query)
 
@@ -711,9 +767,8 @@ def search_movies(query, language="", quality="", season=""):
     results = []
 
     for movie in rows:
-        title = clean_name(movie["title"])
-
-        if not (q == title or q in title or title in q):
+        score = title_match_score(query, movie["title"])
+        if score == 0.0:
             continue
 
         if language and detect_language(movie["title"]) != language:
@@ -725,9 +780,11 @@ def search_movies(query, language="", quality="", season=""):
         if season and detect_season(movie["title"]) != season:
             continue
 
-        results.append(movie)
+        results.append((score, movie))
 
-    return results
+    # Best title matches first; keep newer uploads first when scores are equal.
+    results.sort(key=lambda item: (item[0], item[1]["id"]), reverse=True)
+    return [movie for _, movie in results]
 
 
 # ==================================================
