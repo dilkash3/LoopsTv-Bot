@@ -30,8 +30,8 @@ WEBHOOK_SECRET = BOT_TOKEN.replace(":", "")
 
 BACKUP_LINK = "https://t.me/+1ayebiUkHWg2MmI1"
 HOW_TO_VERIFY_LINK = "https://t.me/How_opens/3"
-AROLINK_API_TOKEN = os.environ.get("AROLINK_API_TOKEN", "").strip()
-AROLINK_API_URL = "https://arolinks.com/st"
+VPLINK_API_TOKEN = os.environ.get("VPLINK_API_TOKEN", "").strip()
+VPLINK_API_URL = "https://vplink.in/api"
 VERIFY_TOKEN_MINUTES = 10
 
 BOT_USERNAME = None
@@ -39,6 +39,8 @@ IST = ZoneInfo("Asia/Kolkata")
 
 PAGE_SIZE = 10
 DELETE_AFTER_SECONDS = 300
+GROUP_MESSAGE_DELETE_SECONDS = 30 * 60
+GROUP_DELETE_LOCK_ID = 782341906
 
 app = Flask(__name__)
 
@@ -118,6 +120,28 @@ def init_db():
         conn.execute("""
             CREATE INDEX IF NOT EXISTS search_sessions_created_idx
             ON search_sessions (created_at)
+        """)
+
+        # Persistent per-message deletion queue for group requests/results.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS group_message_deletions (
+                chat_id BIGINT NOT NULL,
+                message_id BIGINT NOT NULL,
+                delete_at TIMESTAMPTZ NOT NULL,
+                PRIMARY KEY (chat_id, message_id)
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS group_message_deletions_due_idx
+            ON group_message_deletions (delete_at)
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS protected_group_messages (
+                chat_id BIGINT NOT NULL,
+                message_id BIGINT NOT NULL,
+                protected_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (chat_id, message_id)
+            )
         """)
 
     print("Database initialized successfully.")
@@ -303,12 +327,122 @@ def tg(method, data=None):
         return {}
 
 
+def schedule_group_message_delete(chat_id, message_id, delay=GROUP_MESSAGE_DELETE_SECONDS):
+    """Schedule one group message for deletion relative to its own arrival time."""
+    if not chat_id or not message_id:
+        return
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO group_message_deletions (chat_id, message_id, delete_at)
+            VALUES (%s, %s, CURRENT_TIMESTAMP + (%s * INTERVAL '1 second'))
+            ON CONFLICT (chat_id, message_id)
+            DO UPDATE SET delete_at = EXCLUDED.delete_at
+        """, (chat_id, message_id, int(delay)))
+
+
+def protect_pinned_group_message(chat_id, message_id):
+    if not chat_id or not message_id:
+        return
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO protected_group_messages (chat_id, message_id)
+            VALUES (%s, %s) ON CONFLICT DO NOTHING
+        """, (chat_id, message_id))
+        conn.execute("""
+            DELETE FROM group_message_deletions
+            WHERE chat_id = %s AND message_id = %s
+        """, (chat_id, message_id))
+
+
+def is_group_admin_or_owner(chat_id, user):
+    """Fail closed: if Telegram status cannot be checked, do not delete the message."""
+    user_id = user.get("id") if user else None
+    if not user_id:
+        return True
+    if int(user_id) == ADMIN_ID:
+        return True
+    result = tg("getChatMember", {"chat_id": chat_id, "user_id": user_id})
+    if not result.get("ok"):
+        print("Could not verify group member status; protecting message:", result)
+        return True
+    status = (result.get("result") or {}).get("status", "")
+    return status in ("creator", "administrator")
+
+
+def group_deletion_worker():
+    """One PostgreSQL-advisory-locked worker handles durable deletion deadlines."""
+    lock_conn = None
+    try:
+        lock_conn = psycopg.connect(DATABASE_URL, autocommit=True)
+        locked = lock_conn.execute(
+            "SELECT pg_try_advisory_lock(%s)", (GROUP_DELETE_LOCK_ID,)
+        ).fetchone()[0]
+        if not locked:
+            print("Group deletion worker already running in another process.")
+            return
+
+        print("Group message deletion worker started (30 minutes per message).")
+        while True:
+            try:
+                with db() as conn:
+                    due = conn.execute("""
+                        SELECT q.chat_id, q.message_id
+                        FROM group_message_deletions q
+                        WHERE q.delete_at <= CURRENT_TIMESTAMP
+                        ORDER BY q.delete_at
+                        LIMIT 50
+                    """).fetchall()
+
+                for item in due:
+                    chat_id = item["chat_id"]
+                    message_id = item["message_id"]
+                    with db() as conn:
+                        protected = conn.execute("""
+                            SELECT 1 FROM protected_group_messages
+                            WHERE chat_id = %s AND message_id = %s
+                        """, (chat_id, message_id)).fetchone()
+
+                    if not protected:
+                        # Also protect the currently pinned message if Telegram exposes it.
+                        chat_info = tg("getChat", {"chat_id": chat_id})
+                        pinned = (chat_info.get("result") or {}).get("pinned_message") or {}
+                        if pinned.get("message_id") == message_id:
+                            protect_pinned_group_message(chat_id, message_id)
+                            protected = True
+
+                    if not protected:
+                        result = tg("deleteMessage", {
+                            "chat_id": chat_id,
+                            "message_id": message_id
+                        })
+                        if not result.get("ok"):
+                            print("Scheduled group deletion failed:", result)
+
+                    with db() as conn:
+                        conn.execute("""
+                            DELETE FROM group_message_deletions
+                            WHERE chat_id = %s AND message_id = %s
+                        """, (chat_id, message_id))
+            except Exception as e:
+                print("Group deletion worker error:", repr(e))
+            time.sleep(5)
+    except Exception as e:
+        print("Could not start group deletion worker:", repr(e))
+    finally:
+        if lock_conn:
+            try:
+                lock_conn.close()
+            except Exception:
+                pass
+
+
 def send_text(
     chat_id,
     text,
     keyboard=None,
     reply_to_message_id=None,
-    parse_mode=None
+    parse_mode=None,
+    auto_delete_seconds=None
 ):
     data = {"chat_id": chat_id, "text": text}
 
@@ -322,7 +456,16 @@ def send_text(
     if parse_mode:
         data["parse_mode"] = parse_mode
 
-    return tg("sendMessage", data)
+    result = tg("sendMessage", data)
+    if auto_delete_seconds and result.get("ok"):
+        sent_message = result.get("result") or {}
+        if (sent_message.get("chat") or {}).get("type") in ("group", "supergroup"):
+            schedule_group_message_delete(
+                sent_message["chat"]["id"],
+                sent_message["message_id"],
+                auto_delete_seconds
+            )
+    return result
 
 
 def answer_callback(callback_id, text=""):
@@ -645,33 +788,51 @@ def create_search_result(
 def footer_keyboard(token, page=1, total_pages=1):
     bot_username = get_bot_username()
 
-    return {
-        "inline_keyboard": [
-            [
-                {
-                    "text": "REMOVE ADS",
-                    "url": f"https://t.me/{bot_username}?start=removeads"
-                },
-                {
-                    "text": "SEND ALL",
-                    "url": f"https://t.me/{bot_username}?start=all_{token}"
-                }
-            ],
-            [
-                {
-                    "text": "QUALITY",
-                    "callback_data": f"qualitymenu:{token}"
-                },
-                {
-                    "text": "LANGUAGE",
-                    "callback_data": f"langmenu:{token}"
-                },
-                {
-                    "text": "SEASON",
-                    "callback_data": f"seasonmenu:{token}"
-                }
-            ],
-            [
+    rows = [
+        [
+            {
+                "text": "REMOVE ADS",
+                "url": f"https://t.me/{bot_username}?start=removeads"
+            },
+            {
+                "text": "SEND ALL",
+                "url": f"https://t.me/{bot_username}?start=all_{token}"
+            }
+        ],
+        [
+            {
+                "text": "QUALITY",
+                "callback_data": f"qualitymenu:{token}"
+            },
+            {
+                "text": "LANGUAGE",
+                "callback_data": f"langmenu:{token}"
+            },
+            {
+                "text": "SEASON",
+                "callback_data": f"seasonmenu:{token}"
+            }
+        ]
+    ]
+
+    if page < total_pages:
+        rows.append([
+            {
+                "text": "≪ BACK",
+                "callback_data": f"page:{token}:{max(1, page - 1)}"
+            },
+            {
+                "text": f"{page}/{total_pages}",
+                "callback_data": f"page:{token}:{page}"
+            },
+            {
+                "text": "NEXT ≫",
+                "callback_data": f"page:{token}:{min(total_pages, page + 1)}"
+            }
+        ])
+    else:
+        if total_pages > 1:
+            rows.append([
                 {
                     "text": "≪ BACK",
                     "callback_data": f"page:{token}:{max(1, page - 1)}"
@@ -679,14 +840,14 @@ def footer_keyboard(token, page=1, total_pages=1):
                 {
                     "text": f"{page}/{total_pages}",
                     "callback_data": f"page:{token}:{page}"
-                },
-                {
-                    "text": "NEXT ≫",
-                    "callback_data": f"page:{token}:{min(total_pages, page + 1)}"
                 }
-            ]
-        ]
-    }
+            ])
+        rows.append([{
+            "text": "↞  NO MORE PAGES AVAILABLE  ↠",
+            "callback_data": f"nomore:{token}"
+        }])
+
+    return {"inline_keyboard": rows}
 
 
 # ==================================================
@@ -868,49 +1029,50 @@ def consume_arolink_token(token, user_id):
     return row
 
 
-def make_arolink_url(user_id, movie_id=None, session_token=None):
-    if not AROLINK_API_TOKEN:
-        raise RuntimeError("Render environment variable AROLINK_API_TOKEN is missing")
+def make_vplink_url(user_id, movie_id=None, session_token=None):
+    if not VPLINK_API_TOKEN:
+        raise RuntimeError("Render environment variable VPLINK_API_TOKEN is missing")
 
     token = create_arolink_token(user_id, movie_id, session_token)
     destination = f"https://t.me/{get_bot_username()}?start=v_{token}"
 
-    # Arolinks Quick Link API: API token + destination URL.
-    response = requests.get(
-        AROLINK_API_URL,
-        params={"api": AROLINK_API_TOKEN, "url": destination},
-        timeout=20
-    )
-    response.raise_for_status()
-
-    body = response.text.strip()
-    short_url = ""
     try:
-        data = response.json()
-        if isinstance(data, str):
-            short_url = data.strip()
-        elif isinstance(data, dict):
-            for key in ("shortenedUrl", "shortened_url", "short_url", "shorturl", "short", "url", "link"):
-                value = data.get(key)
-                if isinstance(value, str) and value.startswith("http"):
-                    short_url = value
-                    break
-            if not short_url:
-                nested = data.get("data") or data.get("result")
-                if isinstance(nested, dict):
+        # VPLINK Developers API: GET /api?api=TOKEN&url=DESTINATION
+        response = requests.get(
+            VPLINK_API_URL,
+            params={"api": VPLINK_API_TOKEN, "url": destination},
+            timeout=20
+        )
+        response.raise_for_status()
+
+        body = response.text.strip()
+        short_url = ""
+        try:
+            data = response.json()
+            if isinstance(data, str):
+                short_url = data.strip()
+            elif isinstance(data, dict):
+                if str(data.get("status", "")).lower() == "success":
                     for key in ("shortenedUrl", "shortened_url", "short_url", "shorturl", "short", "url", "link"):
-                        value = nested.get(key)
+                        value = data.get(key)
                         if isinstance(value, str) and value.startswith("http"):
                             short_url = value
                             break
-    except ValueError:
-        pass
+                elif data.get("message"):
+                    raise RuntimeError(f"VPLINK API error: {data.get('message')}")
+        except ValueError:
+            pass
 
-    if not short_url and body.startswith("http"):
-        short_url = body.split()[0].strip('"\'')
-    if not short_url:
-        raise RuntimeError("Arolink API response did not contain a short URL: " + body[:300])
-    return short_url
+        if not short_url and body.startswith("http"):
+            short_url = body.split()[0].strip("\"'")
+        if not short_url:
+            raise RuntimeError("VPLINK API response did not contain a short URL: " + body[:300])
+        return short_url
+    except Exception:
+        # Do not leave a live one-time return token if short-link creation failed.
+        with db() as conn:
+            conn.execute("DELETE FROM arolink_tokens WHERE token = %s AND used_at IS NULL", (token,))
+        raise
 
 
 def verification_keyboard(short_url):
@@ -949,11 +1111,11 @@ def schedule_message_delete(chat_id, message_id, delay=DELETE_AFTER_SECONDS):
 
 def send_verification(chat_id, movie_id, user):
     mention = user_mention(user)
+    short_url = None
     try:
-        short_url = make_arolink_url(user["id"], movie_id=int(movie_id))
+        short_url = make_vplink_url(user["id"], movie_id=int(movie_id))
     except Exception as e:
-        print("Arolink link error:", repr(e))
-        return send_text(chat_id, "❌ Verification link abhi generate nahi ho paya. Please thodi der baad try karein.")
+        print("VPLINK link error:", repr(e))
 
     message = (
         f"👋 <b><i>ʜᴇʟʟᴏ {mention},</i></b>\n\n"
@@ -970,7 +1132,10 @@ def send_verification(chat_id, movie_id, user):
         "ᴅɪʀᴇᴄᴛ ꜰɪʟᴇꜱ ᴡɪᴛʜᴏᴜᴛ ᴠᴇʀɪꜰʏɪɴɢ? "
         "ᴜᴘɢʀᴀᴅᴇ ᴛᴏ ᴏᴜʀ ᴘʀᴇᴍɪᴜᴍ ꜱᴇʀᴠɪᴄᴇ ᴛᴏᴅᴀʏ.</i></b>"
     )
-    result = send_text(chat_id, message, verification_keyboard(short_url), parse_mode="HTML")
+    keyboard = verification_keyboard(short_url) if short_url else {
+        "inline_keyboard": [[{"text": "⁉️ HOW TO VERIFY ⁉️", "url": HOW_TO_VERIFY_LINK}]]
+    }
+    result = send_text(chat_id, message, keyboard, parse_mode="HTML")
     if result.get("ok"):
         schedule_message_delete(chat_id, result.get("result", {}).get("message_id"))
     return result
@@ -978,11 +1143,11 @@ def send_verification(chat_id, movie_id, user):
 
 def send_verification_all(chat_id, token, user):
     mention = user_mention(user)
+    short_url = None
     try:
-        short_url = make_arolink_url(user["id"], session_token=token)
+        short_url = make_vplink_url(user["id"], session_token=token)
     except Exception as e:
-        print("Arolink link error:", repr(e))
-        return send_text(chat_id, "❌ Verification link abhi generate nahi ho paya. Please thodi der baad try karein.")
+        print("VPLINK link error:", repr(e))
 
     message = (
         f"👋 <b><i>ʜᴇʟʟᴏ {mention},</i></b>\n\n"
@@ -992,13 +1157,16 @@ def send_verification_all(chat_id, token, user):
         " <b><i>1/3 ✓</i></b>\n\n"
         "<b><i>🚀 ᴄᴏᴍᴘʟᴇᴛᴇ ᴅᴀɪʟʏ ᴠᴇʀɪꜰɪᴄᴀᴛɪᴏɴ ᴛᴏ ɢᴇᴛ ʏᴏᴜʀ ꜰɪʟᴇꜱ.</i></b>"
     )
-    result = send_text(chat_id, message, verification_all_keyboard(short_url), parse_mode="HTML")
+    keyboard = verification_all_keyboard(short_url) if short_url else {
+        "inline_keyboard": [[{"text": "⁉️ HOW TO VERIFY ⁉️", "url": HOW_TO_VERIFY_LINK}]]
+    }
+    result = send_text(chat_id, message, keyboard, parse_mode="HTML")
     if result.get("ok"):
         schedule_message_delete(chat_id, result.get("result", {}).get("message_id"))
     return result
 
 
-def complete_arolink_return(chat_id, user, token):
+def complete_vplink_return(chat_id, user, token):
     row = consume_arolink_token(token, user["id"])
     if not row:
         send_text(chat_id, "❌ Verification link invalid, expired, ya pehle use ho chuka hai. Movie link dobara open karke verify karein.")
@@ -1525,6 +1693,9 @@ def handle_callback(callback):
             render_search_session(token, message)
             return
 
+        if action == "nomore":
+            return
+
         if action == "qualitymenu":
             tg("editMessageReplyMarkup", {
                 "chat_id": chat_id,
@@ -1627,9 +1798,9 @@ def handle_update(update):
             parts = text.split(maxsplit=1)
             payload = parts[1] if len(parts) > 1 else ""
 
-            # One-time Arolink return deep link.
+            # One-time VPLINK return deep link.
             if payload.startswith("v_"):
-                complete_arolink_return(chat_id, user, payload[2:])
+                complete_vplink_return(chat_id, user, payload[2:])
                 return
 
             if payload == "removeads":
@@ -1804,9 +1975,26 @@ def handle_update(update):
 
         return
 
-    # GROUP SEARCH
-    if chat_type in ("group", "supergroup") and text:
-        if text.startswith("/"):
+    # GROUP: preserve owner/admin messages; schedule every ordinary member message
+    # independently, including misspellings and non-text messages.
+    if chat_type in ("group", "supergroup"):
+        # Telegram sends a service message containing pinned_message when a message is pinned.
+        pinned_message = message.get("pinned_message")
+        if pinned_message:
+            protect_pinned_group_message(chat_id, pinned_message.get("message_id"))
+
+        # Anonymous-admin/channel-sender messages have sender_chat and are protected.
+        if message.get("sender_chat"):
+            return
+
+        if is_group_admin_or_owner(chat_id, user):
+            return
+
+        # Every ordinary user's message gets its own 30-minute deadline.
+        schedule_group_message_delete(chat_id, message.get("message_id"))
+
+        # Only text messages are used as movie/show search requests.
+        if not text or text.startswith("/"):
             return
 
         started = time.time()
@@ -1819,7 +2007,8 @@ def handle_update(update):
                 no_files_message(text),
                 no_files_keyboard(text),
                 reply_to_message_id=message.get("message_id"),
-                parse_mode="HTML"
+                parse_mode="HTML",
+                auto_delete_seconds=GROUP_MESSAGE_DELETE_SECONDS
             )
             return
 
@@ -1851,8 +2040,10 @@ def handle_update(update):
             result_text,
             keyboard,
             reply_to_message_id=message.get("message_id"),
-            parse_mode="HTML"
+            parse_mode="HTML",
+            auto_delete_seconds=GROUP_MESSAGE_DELETE_SECONDS
         )
+        return
 
 
 # ==================================================
@@ -1900,6 +2091,12 @@ def webhook():
 # ==================================================
 
 init_db()
+
+threading.Thread(
+    target=group_deletion_worker,
+    daemon=True,
+    name="group-message-deletion-worker"
+).start()
 
 webhook_result = tg("setWebhook", {
     "url": BASE_URL + WEBHOOK_PATH,
