@@ -469,10 +469,11 @@ def send_text(
     return result
 
 
-def answer_callback(callback_id, text=""):
+def answer_callback(callback_id, text="", show_alert=False):
     return tg("answerCallbackQuery", {
         "callback_query_id": callback_id,
-        "text": text
+        "text": text,
+        "show_alert": show_alert
     })
 
 
@@ -509,7 +510,7 @@ def clean_name(name):
 
 
 def clean_movie_title(raw_title):
-    """Return only the media title, removing branding and promotional text."""
+    """Keep only title text before the first LoopsTv/AapkaFreeTv marker."""
     if not raw_title:
         return ""
 
@@ -519,25 +520,25 @@ def clean_movie_title(raw_title):
         if not value:
             continue
 
-        lower = value.lower()
+        # If either branding marker appears anywhere in a line, discard it
+        # and everything after it. The match is case-insensitive.
+        marker = re.search(r"(?:LoopsTv|AapkaFreeTv)", value, flags=re.IGNORECASE)
+        if marker:
+            value = value[:marker.start()].rstrip(" -_|•")
 
-        # Entire lines that are clearly branding, not part of the title.
-        if "powered by" in lower or "aapkafreetv" in lower:
+        if not value:
+            continue
+
+        lower = value.lower()
+        if "powered by" in lower:
             continue
         if re.fullmatch(r"[-\s⚡️]*join\s+backup\s+channel.*", lower):
             continue
-        if re.fullmatch(r"[-\s]*loops\s*tv", lower):
-            continue
 
-        # Remove branding fragments while preserving the actual title.
+        # Remove unrelated Telegram links and bot identifiers from the title.
         value = re.sub(r"https?://t\.me/\+?[A-Za-z0-9_/-]+", "", value, flags=re.IGNORECASE)
         value = re.sub(r"@LoopsTv_Bot", "", value, flags=re.IGNORECASE)
         value = re.sub(r"\bLoopsTv_bot\.py\b", "", value, flags=re.IGNORECASE)
-        value = re.sub(r"\bJoin\s+Backup\s+Channel\b", "", value, flags=re.IGNORECASE)
-        value = re.sub(r"\\s*[-|]\\s*LoopsTv$", "", value, flags=re.IGNORECASE)
-        if re.fullmatch(r"[-\\s]*LoopsTv", value, flags=re.IGNORECASE):
-            value = ""
-
         value = re.sub(r"\s*[|•]+\s*", " ", value)
         value = re.sub(r"\s{2,}", " ", value).strip(" -|•_")
 
@@ -1333,8 +1334,9 @@ def send_one_file(chat_id, movie):
 
     clean_title = clean_movie_title(movie["title"]) or "Untitled"
     caption = (
-        "<b>" + html.escape(clean_title) + "</b>\n\n"
-        '<a href="https://t.me/LoopsTv">LoopsTv</a>\n'
+        '<a href="https://t.me/LoopsTv"><b>'
+        + html.escape(clean_title)
+        + "</b></a>\n\n"
         '⚡️Join: <a href="https://t.me/LoopsTv">LoopsTv</a>'
     )
 
@@ -1735,9 +1737,17 @@ def handle_callback(callback):
             answer_callback(callback_id, "Search session expired.")
             return
 
-        # IMPORTANT:
-        # No creator-ID restriction here.
-        # Anyone in the group can use these buttons.
+        # Only the user who created this group search can operate its
+        # pagination and filter controls. The movie title links above remain
+        # ordinary Telegram deep links and are still clickable by other users.
+        if int(session["user_id"]) != int(user_id):
+            answer_callback(
+                callback_id,
+                "❌ You haven't searched for this. It's not your file.",
+                show_alert=True
+            )
+            return
+
         answer_callback(callback_id)
 
         if action == "page":
