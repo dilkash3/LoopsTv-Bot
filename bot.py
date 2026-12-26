@@ -827,14 +827,18 @@ def create_search_result(
     page=1,
     total_pages=1
 ):
-    # In the group, show only the clickable movie titles.
+    # Show continuous numbering across pages, while keeping each title clickable.
     bot_username = get_bot_username()
     movie_links = []
+    try:
+        first_number = (max(1, int(page)) - 1) * PAGE_SIZE + 1
+    except (TypeError, ValueError):
+        first_number = 1
 
-    for movie in results:
+    for number, movie in enumerate(results, start=first_number):
         link = f"https://t.me/{bot_username}?start={movie['id']}"
         title = html.escape(clean_movie_title(movie["title"]) or movie["title"])
-        movie_links.append(f'<a href="{link}"><b>{title}</b></a>')
+        movie_links.append(f'{number}. <a href="{link}"><b>{title}</b></a>')
 
     return "\n\n".join(movie_links) if movie_links else "❌ NO FILES FOUND"
 
