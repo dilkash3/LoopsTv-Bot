@@ -30,7 +30,7 @@ WEBHOOK_PATH = "/telegram-webhook"
 WEBHOOK_SECRET = BOT_TOKEN.replace(":", "")
 
 BACKUP_LINK = "https://t.me/+1ayebiUkHWg2MmI1"
-HOW_TO_VERIFY_LINK = "https://t.me/How_opens/3"
+HOW_TO_VERIFY_LINK = "https://t.me/How_opens/5"
 VPLINK_API_TOKEN = os.environ.get("VPLINK_API_TOKEN", "").strip()
 VPLINK_API_URL = "https://vplink.in/api"
 VERIFY_TOKEN_MINUTES = 10
@@ -82,7 +82,7 @@ def init_db():
         """)
 
         conn.execute("""
-            CREATE TABLE IF NOT EXISTS arolink_tokens (
+            CREATE TABLE IF NOT EXISTS verification_tokens (
                 token TEXT PRIMARY KEY,
                 user_id BIGINT NOT NULL,
                 movie_id INTEGER NULL,
@@ -1064,25 +1064,25 @@ def season_keyboard(token):
 
 
 # ==================================================
-# AROLINK ONE-TIME VERIFICATION TOKENS
+# ONE-TIME VERIFICATION TOKENS
 # ==================================================
 
-def create_arolink_token(user_id, movie_id=None, session_token=None):
+def create_verification_token(user_id, movie_id=None, session_token=None):
     token = secrets.token_urlsafe(15).replace("-", "").replace("_", "")[:20]
     with db() as conn:
         conn.execute("""
-            INSERT INTO arolink_tokens
+            INSERT INTO verification_tokens
             (token, user_id, movie_id, session_token, expires_at)
             VALUES (%s, %s, %s, %s, NOW() + (%s * INTERVAL '1 minute'))
         """, (token, user_id, movie_id, session_token, VERIFY_TOKEN_MINUTES))
     return token
 
 
-def consume_arolink_token(token, user_id):
+def consume_verification_token(token, user_id):
     # Atomic one-time consume: wrong user, expired, or already-used tokens fail.
     with db() as conn:
         row = conn.execute("""
-            UPDATE arolink_tokens
+            UPDATE verification_tokens
             SET used_at = NOW()
             WHERE token = %s AND user_id = %s
               AND used_at IS NULL AND expires_at > NOW()
@@ -1095,7 +1095,7 @@ def make_vplink_url(user_id, movie_id=None, session_token=None):
     if not VPLINK_API_TOKEN:
         raise RuntimeError("Render environment variable VPLINK_API_TOKEN is missing")
 
-    token = create_arolink_token(user_id, movie_id, session_token)
+    token = create_verification_token(user_id, movie_id, session_token)
     destination = f"https://t.me/{get_bot_username()}?start=v_{token}"
 
     try:
@@ -1133,7 +1133,7 @@ def make_vplink_url(user_id, movie_id=None, session_token=None):
     except Exception:
         # Do not leave a live one-time return token if short-link creation failed.
         with db() as conn:
-            conn.execute("DELETE FROM arolink_tokens WHERE token = %s AND used_at IS NULL", (token,))
+            conn.execute("DELETE FROM verification_tokens WHERE token = %s AND used_at IS NULL", (token,))
         raise
 
 
@@ -1229,7 +1229,7 @@ def send_verification_all(chat_id, token, user):
 
 
 def complete_vplink_return(chat_id, user, token):
-    row = consume_arolink_token(token, user["id"])
+    row = consume_verification_token(token, user["id"])
     if not row:
         send_text(chat_id, "❌ Verification link invalid, expired, ya pehle use ho chuka hai. Movie link dobara open karke verify karein.")
         return
@@ -1661,9 +1661,9 @@ def handle_callback(callback):
         })
         return
 
-    # Old verification callbacks are rejected; verification now goes through Arolink.
+    # Old verification callbacks are rejected; verification now goes through VPLINK.
     if data.startswith("verify:") or data.startswith("verifyall:"):
-        answer_callback(callback_id, "Please use the Arolink verification link.")
+        answer_callback(callback_id, "Please use the VPLINK verification link.")
         return
 
     # SINGLE FILE GET
