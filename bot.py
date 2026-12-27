@@ -751,6 +751,47 @@ def title_match_score(query, raw_title):
     return fuzzy_total / len(query_words)
 
 
+
+
+def title_match_position(query, raw_title):
+    """Return the zero-based word position where the query first appears."""
+    q = clean_name(query)
+    title = clean_name(clean_movie_title(raw_title) or raw_title)
+    query_words = [
+        word for word in q.split()
+        if word not in {"the", "and", "a", "an", "of", "movie", "movies",
+                        "film", "films", "web", "series", "show", "shows"}
+    ]
+    title_words = title.split()
+
+    if not query_words or not title_words:
+        return 10**6
+
+    # Prefer the position of the complete query phrase when it appears contiguously.
+    width = len(query_words)
+    for i in range(len(title_words) - width + 1):
+        if title_words[i:i + width] == query_words:
+            return i
+
+    # For partial/fuzzy matches, use the earliest position of a matching word.
+    positions = []
+    for query_word in query_words:
+        for i, title_word in enumerate(title_words):
+            if (title_word == query_word or
+                (len(query_word) >= 3 and title_word.startswith(query_word))):
+                positions.append(i)
+                break
+        else:
+            if len(query_word) >= 4:
+                for i, title_word in enumerate(title_words):
+                    ratio = SequenceMatcher(None, query_word, title_word).ratio()
+                    minimum = 0.78 if len(query_word) >= 5 else 0.84
+                    if ratio >= minimum:
+                        positions.append(i)
+                        break
+
+    return min(positions) if positions else 10**6
+
 def search_movies(query, language="", quality="", season=""):
     q = clean_name(query)
 
@@ -781,11 +822,13 @@ def search_movies(query, language="", quality="", season=""):
         if season and detect_season(movie["title"]) != season:
             continue
 
-        results.append((score, movie))
+        position = title_match_position(query, movie["title"])
+        results.append((score, position, movie))
 
-    # Best title matches first; keep newer uploads first when scores are equal.
-    results.sort(key=lambda item: (item[0], item[1]["id"]), reverse=True)
-    return [movie for _, movie in results]
+    # First rank by match quality, then by how early the searched word appears
+    # in the title (first word, second word, third word...), then newest upload.
+    results.sort(key=lambda item: (item[0], -item[1], item[2]["id"]), reverse=True)
+    return [movie for _, _, movie in results]
 
 
 # ==================================================
