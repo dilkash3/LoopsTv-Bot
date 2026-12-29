@@ -21,7 +21,8 @@ from psycopg.rows import dict_row
 # ==================================================
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
+ADMIN_ID = int(os.environ["ADMIN_ID"])  # Owner
+SECOND_ADMIN_ID = 8841461681  # Upload/delete/delete-latest only
 DATABASE_URL = os.environ["DATABASE_URL"]
 BASE_URL = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
 
@@ -42,6 +43,10 @@ PAGE_SIZE = 10
 DELETE_AFTER_SECONDS = 300
 GROUP_MESSAGE_DELETE_SECONDS = 30 * 60
 GROUP_DELETE_LOCK_ID = 782341906
+
+
+def is_upload_admin(user_id):
+    return user_id in (ADMIN_ID, SECOND_ADMIN_ID)
 
 app = Flask(__name__)
 
@@ -176,6 +181,20 @@ def save_movie(title, file_id, file_type, file_size):
             RETURNING id
         """, (title, file_id, file_type, file_size)).fetchone()
         return row["id"]
+
+
+def find_movie_by_normalized_title(title):
+    """Exact cleaned-title duplicate check; quality/resolution remains part of title."""
+    wanted = clean_name(clean_movie_title(title))
+    if not wanted:
+        return None
+    with db() as conn:
+        rows = conn.execute("SELECT id, title, file_id FROM movies ORDER BY id ASC").fetchall()
+    for row in rows:
+        existing = clean_name(clean_movie_title(row["title"]))
+        if existing == wanted:
+            return row
+    return None
 
 
 def get_movie(movie_id):
@@ -1480,7 +1499,7 @@ def receive_upload(message):
     chat = message.get("chat", {})
     chat_id = chat.get("id")
 
-    if user.get("id") != ADMIN_ID:
+    if not is_upload_admin(user.get("id")):
         return
 
     if chat.get("type") != "private":
@@ -1490,6 +1509,9 @@ def receive_upload(message):
     caption = message.get("caption", "") or ""
 
     if "/setverifiedimage" in caption:
+        if not is_owner(user.get("id")):
+            send_text(chat_id, "❌ Only the owner can change the verification image.")
+            return
         photos = message.get("photo", [])
 
         if photos:
@@ -1536,6 +1558,21 @@ def receive_upload(message):
         title = title or "Photo"
 
     if not file_id:
+        return
+
+    # Duplicate means the exact same cleaned title. Resolution/quality stays in
+    # the title, so 720p and 480p are treated as different files.
+    duplicate = find_movie_by_normalized_title(title)
+    if duplicate:
+        send_text(
+            chat_id,
+            "⚠️ <b>DUPLICATE FILE — NOT SAVED</b>\n\n"
+            f"📁 {html.escape(title)}\n"
+            f"🆔 Existing File ID: <code>{duplicate['id']}</code>\n\n"
+            "A file with the same cleaned title is already in the database."
+            ,
+            parse_mode="HTML"
+        )
         return
 
     movie_id = save_movie(title, file_id, file_type, file_size)
@@ -1629,7 +1666,7 @@ def handle_callback(callback):
     # ADMIN BULK DELETE CONFIRMATION
     if data.startswith("dellatestconfirm:") or data.startswith("dellatestcancel:"):
         action, raw_limit = data.split(":", 1)
-        if user_id != ADMIN_ID:
+        if not is_upload_admin(user_id):
             answer_callback(callback_id, "Admin only.")
             return
         if not raw_limit.isdigit() or int(raw_limit) < 1 or int(raw_limit) > 10000:
@@ -1665,7 +1702,7 @@ def handle_callback(callback):
     # ADMIN DELETE CONFIRMATION
     if data.startswith("delconfirm:") or data.startswith("delcancel:"):
         action, raw_id = data.split(":", 1)
-        if user_id != ADMIN_ID:
+        if not is_upload_admin(user_id):
             answer_callback(callback_id, "Admin only.")
             return
         if not raw_id.isdigit():
@@ -1986,7 +2023,7 @@ def handle_update(update):
             return
 
         # ADMIN: safely delete an incorrect movie record from PostgreSQL.
-        if text.startswith("/deletefile") and user.get("id") == ADMIN_ID:
+        if text.startswith("/deletefile") and is_upload_admin(user.get("id")):
             parts = text.split()
             if len(parts) != 2 or not parts[1].isdigit():
                 send_text(
@@ -2021,7 +2058,7 @@ def handle_update(update):
             return
 
         # ADMIN: remove the newest N movie records from search, with confirmation.
-        if text.startswith("/delete_latest") and user.get("id") == ADMIN_ID:
+        if text.startswith("/delete_latest") and is_upload_admin(user.get("id")):
             parts = text.split()
             if len(parts) != 2 or not parts[1].isdigit():
                 send_text(
@@ -2067,7 +2104,7 @@ def handle_update(update):
             )
             return
 
-        if text == "/upload" and user.get("id") == ADMIN_ID:
+        if text == "/upload" and is_upload_admin(user.get("id")):
             send_text(chat_id, "📤 Please send the movie or file now.")
             return
 
@@ -2075,7 +2112,7 @@ def handle_update(update):
             receive_upload(message)
             return
 
-        if user.get("id") == ADMIN_ID and any(
+        if is_upload_admin(user.get("id")) and any(
             key in message
             for key in ("document", "video", "audio", "photo")
         ):
