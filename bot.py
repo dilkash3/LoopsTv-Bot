@@ -529,7 +529,7 @@ def clean_name(name):
 
 
 def clean_movie_title(raw_title):
-    """Keep only title text before the first LoopsTv/AapkaFreeTv marker."""
+    """Keep only the movie/show title; remove Join and branding footer lines."""
     if not raw_title:
         return ""
 
@@ -539,8 +539,24 @@ def clean_movie_title(raw_title):
         if not value:
             continue
 
-        # If either branding marker appears anywhere in a line, discard it
-        # and everything after it. The match is case-insensitive.
+        # Remove either Join footer form (including emoji + Markdown links):
+        #   ⚡️Join: https://t.me/...
+        #   ♻️ Join: [https://t.me/](https://t.me/...)
+        #   [**⚡️Join: https://t.me/**](https://t.me/...?start=...)
+        #   ⚜ Join:-[https://t.me/...](https://t.me/...)
+        # If Join appears after title text on the same line, keep only the title.
+        join_marker = re.search(
+            r"(?:&#x20;)?(?:\[)?(?:\*\*)?(?:⚡️|♻️|⚜️?)?\s*join\s*[:-]?",
+            value,
+            flags=re.IGNORECASE
+        )
+        if join_marker:
+            value = value[:join_marker.start()].rstrip(" -_|•")
+
+        if not value:
+            continue
+
+        # Stop at LoopsTv/AapkaFreeTv branding markers.
         marker = re.search(
             r"(?:AapkaFreeTv|LoopsTv|@LoopsTv_Bot|@App_Zone2)",
             value,
@@ -549,21 +565,23 @@ def clean_movie_title(raw_title):
         if marker:
             value = value[:marker.start()].rstrip(" -_|•")
 
-        if not value:
+        # Remove leftover Markdown bold wrappers from truncated footer lines.
+        value = value.replace("**", "").strip()
+        if not value or not re.search(r"[A-Za-z0-9]", value):
             continue
 
         lower = value.lower()
         if "powered by" in lower:
             continue
-        if re.fullmatch(r"[-\s⚡️]*join\s+backup\s+channel.*", lower):
+        if re.fullmatch(r"[-\s⚡️♻️]*join\s+backup\s+channel.*", lower):
             continue
 
         # Remove unrelated Telegram links and bot identifiers from the title.
-        value = re.sub(r"https?://t\.me/\+?[A-Za-z0-9_/-]+", "", value, flags=re.IGNORECASE)
+        value = re.sub(r"https?://t\.me/\+?[A-Za-z0-9_/?=&-]+", "", value, flags=re.IGNORECASE)
         value = re.sub(r"@LoopsTv_Bot", "", value, flags=re.IGNORECASE)
         value = re.sub(r"\bLoopsTv_bot\.py\b", "", value, flags=re.IGNORECASE)
         value = re.sub(r"\s*[|•]+\s*", " ", value)
-        value = re.sub(r"\s{2,}", " ", value).strip(" -|•_")
+        value = re.sub(r"\s{2,}", " ", value).strip(" -|•_\t")
 
         if value:
             kept_lines.append(value)
