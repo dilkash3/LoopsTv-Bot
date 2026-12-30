@@ -835,7 +835,7 @@ def search_movies(query, language="", quality="", season=""):
             SELECT *
             FROM movies
             ORDER BY id DESC
-            LIMIT 1000
+            LIMIT 10000000
         """).fetchall()
 
     results = []
