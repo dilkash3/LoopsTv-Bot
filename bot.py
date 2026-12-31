@@ -119,6 +119,11 @@ def init_db():
         """)
 
         conn.execute("""
+            ALTER TABLE search_sessions
+            ADD COLUMN IF NOT EXISTS elapsed REAL DEFAULT 0
+        """)
+
+        conn.execute("""
             CREATE INDEX IF NOT EXISTS movies_title_idx
             ON movies (id DESC)
         """)
@@ -285,15 +290,15 @@ def save_user_verification(user_id):
 # SEARCH SESSION
 # ==================================================
 
-def create_search_session(chat_id, user_id, query, requester=""):
+def create_search_session(chat_id, user_id, query, requester="", elapsed=0):
     token = uuid.uuid4().hex[:10]
 
     with db() as conn:
         conn.execute("""
             INSERT INTO search_sessions
-            (token, chat_id, user_id, query, requester)
-            VALUES (%s, %s, %s, %s, %s)
-        """, (token, chat_id, user_id, query, requester))
+            (token, chat_id, user_id, query, requester, elapsed)
+            VALUES (%s, %s, %s, %s, %s, %s)
+        """, (token, chat_id, user_id, query, requester, elapsed))
 
     return token
 
@@ -902,7 +907,7 @@ def create_search_result(
     page=1,
     total_pages=1
 ):
-    # Show continuous numbering across pages, while keeping each title clickable.
+    # Branded search header plus numbered, clickable file titles.
     bot_username = get_bot_username()
     movie_links = []
     try:
@@ -910,12 +915,34 @@ def create_search_result(
     except (TypeError, ValueError):
         first_number = 1
 
+    requester = (user or {}).get("first_name") or "User"
+    requester = html.escape(str(requester))
+    safe_query = html.escape(str(query))
+
     for number, movie in enumerate(results, start=first_number):
         link = f"https://t.me/{bot_username}?start={movie['id']}"
         title = html.escape(clean_movie_title(movie["title"]) or movie["title"])
-        movie_links.append(f'{number}. <a href="{link}"><b>{title}</b></a>')
+        size = format_size(movie.get("file_size", 0))
+        movie_links.append(
+            f'{number}. <a href="{link}"><b>[{html.escape(size)}] {title}</b></a>'
+        )
 
-    return "\n\n".join(movie_links) if movie_links else "❌ NO FILES FOUND"
+    if not movie_links:
+        return "❌ NO FILES FOUND"
+
+    try:
+        elapsed_text = f"{max(0, float(elapsed)):.2f} Seconds"
+    except (TypeError, ValueError):
+        elapsed_text = "—"
+
+    header = (
+        f"🏷 <b>ᴛɪᴛʟᴇ :</b> {safe_query}\n"
+        f"⏰ <b>ʀᴇsᴜʟᴛ ɪɴ :</b> {elapsed_text}\n\n"
+        f"📝 <b>ʀᴇǫᴜᴇsᴛᴇᴅ ʙʏ :</b> {requester}\n"
+        f"⚜️ <b>ᴘᴏᴡᴇʀᴇᴅ ʙʏ :</b> ⚡ LoopsTv\n\n"
+        f"<u><b>ʏᴏᴜʀ ʀᴇǫᴜᴇsᴛᴇᴅ ꜰɪʟᴇs ᴀʀᴇ ʜᴇʀᴇ</b></u>"
+    )
+    return header + "\n\n" + "\n\n".join(movie_links)
 
 
 # ==================================================
@@ -1048,7 +1075,7 @@ def render_search_session(token, callback_message=None):
         session["query"],
         results,
         user,
-        0,
+        session.get("elapsed", 0),
         page,
         total_pages
     )
@@ -2180,7 +2207,8 @@ def handle_update(update):
             chat_id,
             user["id"],
             text,
-            requested_by_name(user)
+            requested_by_name(user),
+            elapsed
         )
 
         total_pages = max(
