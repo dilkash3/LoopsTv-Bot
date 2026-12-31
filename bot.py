@@ -128,6 +128,19 @@ def init_db():
             ON movies (id DESC)
         """)
 
+        # Optional PostgreSQL trigram index: accelerates title substring/fuzzy lookup.
+        # If the database role cannot install the extension, normal search still works
+        # through the safe full-scan fallback in search_movies().
+        try:
+            with conn.transaction():
+                conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+                conn.execute("""
+                    CREATE INDEX IF NOT EXISTS movies_title_trgm_idx
+                    ON movies USING GIN (lower(title) gin_trgm_ops)
+                """)
+        except Exception as exc:
+            print(f"Trigram search index unavailable; fallback search will be used: {exc}")
+
         conn.execute("""
             CREATE INDEX IF NOT EXISTS search_sessions_created_idx
             ON search_sessions (created_at)
@@ -835,13 +848,42 @@ def search_movies(query, language="", quality="", season=""):
     if len(q) < 2:
         return []
 
+    # Build a broad SQL candidate filter first. The trigram index handles typos;
+    # ILIKE handles exact/partial words (including underscores in stored titles).
+    words = q.split()
+    phrase_pattern = "%" + "%".join(words) + "%"
+    word_patterns = [f"%{word}%" for word in words]
+
+    where_parts = ["lower(title) LIKE %s", "lower(title) % %s"]
+    params = [phrase_pattern, q]
+    if len(word_patterns) > 1:
+        where_parts.append("(" + " AND ".join("lower(title) LIKE %s" for _ in word_patterns) + ")")
+        params.extend(word_patterns)
+
     with db() as conn:
-        rows = conn.execute("""
-            SELECT *
-            FROM movies
-            ORDER BY id DESC
-            LIMIT 100000
-        """).fetchall()
+        try:
+            # Lower threshold catches small spelling mistakes; the GIN index
+            # prevents Python from comparing every one of the 100,000 rows.
+            with conn.transaction():
+                conn.execute("SET LOCAL pg_trgm.similarity_threshold = '0.08'")
+                rows = conn.execute(f"""
+                    SELECT *
+                    FROM movies
+                    WHERE {' OR '.join(where_parts)}
+                    ORDER BY id DESC
+                    LIMIT 100000
+                """, tuple(params)).fetchall()
+        except Exception as exc:
+            # Older PostgreSQL setups may not have pg_trgm permissions/extension.
+            # Keep the bot functional rather than failing the user's search.
+            print(f"Optimized search unavailable; using fallback scan: {exc}")
+            with conn.transaction():
+                rows = conn.execute("""
+                    SELECT *
+                    FROM movies
+                    ORDER BY id DESC
+                    LIMIT 100000
+                """).fetchall()
 
     results = []
 
