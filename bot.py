@@ -854,7 +854,7 @@ def search_movies(query, language="", quality="", season=""):
     phrase_pattern = "%" + "%".join(words) + "%"
     word_patterns = [f"%{word}%" for word in words]
 
-    where_parts = ["lower(title) LIKE %s", "lower(title) % %s"]
+    where_parts = ["lower(title) LIKE %s", "lower(title) %% %s"]
     params = [phrase_pattern, q]
     if len(word_patterns) > 1:
         where_parts.append("(" + " AND ".join("lower(title) LIKE %s" for _ in word_patterns) + ")")
